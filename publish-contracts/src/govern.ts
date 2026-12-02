@@ -103,6 +103,7 @@ import {
   RETIRE_ROW, buildRetireCalls, parseRetireArgs, retireBeforeProblems, retireReadBackProblems, retireRecordKey, retirePreviewLines, type RetireArgs, type RetireWant,
 } from "./retire-vault.ts";
 import { PublishError } from "./errors.ts";
+import { SAFE_SENTINEL_OWNER, buildRosterCall, rosterChangeEffect, rosterPolicyProblem, safeRuleProblem as rosterRuleProblem, type RosterChange, type SafeRoster } from "./safe/roster.ts";
 import {
   FREEZE_ROW, GOVERNED_PROXY_ABI, UPGRADE_MIGRATIONS, UPGRADE_ROW, buildFreezeCalls, buildMigration, buildUpgradeCall, codeHashOf, freezeSpecsFor, freezeTargets, layoutGateProblems, migrationNameProblems,
   pendingUpgrades, rerecordProxyManifest, runtimeCodeProblems, upgradeRecordKey, type MigrationRecord,
@@ -333,8 +334,8 @@ const thresholdArg = (v: number | string | undefined, row: string): bigint => {
   return BigInt(s);
 };
 
-/** The Safe's linked-list head marker (`SENTINEL_OWNERS` in OwnerManager): the predecessor of the first owner, and never an owner itself. */
-export const SAFE_SENTINEL_OWNER = "0x0000000000000000000000000000000000000001" as Address;
+/** The Safe's linked-list head marker, from the shared roster module (safe/roster.ts). */
+export { SAFE_SENTINEL_OWNER };
 
 /**
  * The arguments of a Safe self-administration row, parsed and checksummed (USAGE on bad input). This is what the row wants and what its read-back
@@ -380,53 +381,32 @@ export function describeSafeAdminWant(want: SafeAdminWant): string {
   }
 }
 
-/** The Safe's owner list and threshold as the chain reports them (getOwners, getThreshold). */
-export interface SafeRoster { owners: readonly Address[]; threshold: bigint }
+export type { SafeRoster };
 
 /**
  * The read-back of a Safe self-administration row against its own arguments: what the live roster says about the owner change and about the threshold.
  * Both true: the change is in effect (a rerun sends nothing). Before the send the same reading decides whether there is anything to send.
  */
 export function safeAdminEffect(want: SafeAdminWant, live: SafeRoster): { owner: boolean; threshold: boolean; problems: string[] } {
-  const has = (x: string) => live.owners.some((y) => y.toLowerCase() === x.toLowerCase());
-  const problems: string[] = [];
-  let owner = true, threshold = true;
+  return rosterChangeEffect(toRosterChange(want), live);
+}
+
+/** A Safe self-administration row's wish as the shared roster module's change (safe/roster.ts builds and checks both tools' calls). */
+export function toRosterChange(want: SafeAdminWant): RosterChange {
   switch (want.row) {
-    case "safe-add-owner": owner = has(want.owner); if (!owner) problems.push(`${want.owner} is not an owner`); break;
-    case "safe-remove-owner": owner = !has(want.owner); if (!owner) problems.push(`${want.owner} is still an owner`); break;
-    case "safe-swap-owner": owner = !has(want.oldOwner) && has(want.newOwner); if (!owner) problems.push(`the swap ${want.oldOwner} -> ${want.newOwner} is not in effect`); break;
-    case "safe-change-threshold": break;
+    case "safe-add-owner": return { kind: "addOwner", owner: want.owner, threshold: want.threshold };
+    case "safe-remove-owner": return { kind: "removeOwner", owner: want.owner, threshold: want.threshold };
+    case "safe-swap-owner": return { kind: "swapOwner", oldOwner: want.oldOwner, newOwner: want.newOwner };
+    case "safe-change-threshold": return { kind: "changeThreshold", threshold: want.threshold };
   }
-  if ("threshold" in want) { threshold = live.threshold === want.threshold; if (!threshold) problems.push(`getThreshold is ${live.threshold}, want ${want.threshold}`); }
-  return { owner, threshold, problems };
 }
 
 /**
  * The rules the Safe contract (OwnerManager) enforces on the change, checked here so a transaction the Safe would revert is never proposed or signed:
- * GS201 (threshold above the owner count after the change), GS203 (the zero address, the sentinel or the Safe itself as an owner), GS204 (already an owner).
- * Returns the problem, or undefined when the Safe would accept the call.
+ * GS201 to GS205 (safe/roster.ts safeRuleProblem). Returns the problem, or undefined when the Safe would accept the call.
  */
 export function safeRuleProblem(want: SafeAdminWant, live: SafeRoster, safe: Address): string | undefined {
-  const has = (x: string) => live.owners.some((y) => y.toLowerCase() === x.toLowerCase());
-  const invalid = (x: Address) => x.toLowerCase() === "0x0000000000000000000000000000000000000000" || x.toLowerCase() === SAFE_SENTINEL_OWNER.toLowerCase() || x.toLowerCase() === safe.toLowerCase();
-  const n = BigInt(live.owners.length);
-  switch (want.row) {
-    case "safe-add-owner":
-      if (invalid(want.owner)) return `${want.owner} cannot be an owner (GS203)`;
-      if (has(want.owner)) return `${want.owner} is already an owner (GS204)`;
-      if (want.threshold > n + 1n) return `threshold ${want.threshold} is above the owner count after the change (${n + 1n}) (GS201)`;
-      return undefined;
-    case "safe-remove-owner":
-      if (want.threshold > n - 1n) return `threshold ${want.threshold} is above the owner count after the change (${n - 1n}) (GS201)`;
-      return undefined;
-    case "safe-swap-owner":
-      if (invalid(want.newOwner)) return `${want.newOwner} cannot be an owner (GS203)`;
-      if (has(want.newOwner)) return `${want.newOwner} is already an owner (GS204)`;
-      return undefined;
-    case "safe-change-threshold":
-      if (want.threshold > n) return `threshold ${want.threshold} is above the owner count (${n}) (GS201)`;
-      return undefined;
-  }
+  return rosterRuleProblem(toRosterChange(want), live, safe);
 }
 
 /**
@@ -443,31 +423,15 @@ export function sheetRosterProblems(live: { owners: readonly string[]; threshold
 
 /** The one call of a self-administration row. `owners` is the Safe's owner list on chain (for the predecessor the Safe's linked list needs). */
 export function buildSelfAdminCall(row: SelfAdminRow, a: Pick<GovernAddrs, "safe" | "timelock">, args: SelfAdminArgs, owners: readonly Address[]): LabelledCall {
-  const prevOf = (o: Address): Address => {
-    const i = owners.findIndex((x) => x.toLowerCase() === o.toLowerCase());
-    if (i < 0) throw new PublishError("USAGE", `${o} is not an owner of the Safe`, { row });
-    return i === 0 ? SAFE_SENTINEL_OWNER : owners[i - 1]!;
-  };
   let call: LabelledCall;
   switch (row) {
-    case "safe-add-owner": {
-      const w = parseSafeAdminArgs(row, args) as Extract<SafeAdminWant, { row: "safe-add-owner" }>;
-      call = { label: `safe.addOwnerWithThreshold(${w.owner}, ${w.threshold})`, target: a.safe, data: encodeFunctionData({ abi: SAFE_ADMIN_ABI, functionName: "addOwnerWithThreshold", args: [w.owner, w.threshold] }) };
-      break;
-    }
-    case "safe-remove-owner": {
-      const w = parseSafeAdminArgs(row, args) as Extract<SafeAdminWant, { row: "safe-remove-owner" }>;
-      call = { label: `safe.removeOwner(${w.owner}, ${w.threshold})`, target: a.safe, data: encodeFunctionData({ abi: SAFE_ADMIN_ABI, functionName: "removeOwner", args: [prevOf(w.owner), w.owner, w.threshold] }) };
-      break;
-    }
-    case "safe-swap-owner": {
-      const w = parseSafeAdminArgs(row, args) as Extract<SafeAdminWant, { row: "safe-swap-owner" }>;
-      call = { label: `safe.swapOwner(${w.oldOwner} -> ${w.newOwner})`, target: a.safe, data: encodeFunctionData({ abi: SAFE_ADMIN_ABI, functionName: "swapOwner", args: [prevOf(w.oldOwner), w.oldOwner, w.newOwner] }) };
-      break;
-    }
-    case "safe-change-threshold": {
-      const w = parseSafeAdminArgs(row, args) as Extract<SafeAdminWant, { row: "safe-change-threshold" }>;
-      call = { label: `safe.changeThreshold(${w.threshold})`, target: a.safe, data: encodeFunctionData({ abi: SAFE_ADMIN_ABI, functionName: "changeThreshold", args: [w.threshold] }) };
+    case "safe-add-owner": case "safe-remove-owner": case "safe-swap-owner": case "safe-change-threshold": {
+      const change = toRosterChange(parseSafeAdminArgs(row, args));
+      if ((change.kind === "removeOwner" || change.kind === "swapOwner") && !owners.some((x) => x.toLowerCase() === (change.kind === "removeOwner" ? change.owner : change.oldOwner).toLowerCase())) {
+        throw new PublishError("USAGE", `${change.kind === "removeOwner" ? change.owner : change.oldOwner} is not an owner of the Safe`, { row });
+      }
+      const c = buildRosterCall(change, a.safe, owners);
+      call = { label: c.label, target: a.safe, data: c.data };
       break;
     }
     case "timelock-grant-role":
@@ -1995,6 +1959,9 @@ export async function runGovern(ctx: RunContext, row: StageRow, manifest: RunMan
       // The Safe's own rules (OwnerManager), checked before anything is proposed or signed: a call the Safe would revert is never sent.
       const rule = safeRuleProblem(want, live, a.safe);
       if (rule !== undefined) throw new PublishError("USAGE", `--row ${selfAdminRow} would be reverted by the Safe: ${rule}. Nothing was sent`, { row: selfAdminRow, problem: rule, owners: live.owners.length, threshold: live.threshold.toString() });
+      // The roster policy on the roster the change leaves (PRODUCTION_ROSTER, the same rule the Safe was created under): at least 3 owners, threshold 2 to N-1.
+      const policy = rosterPolicyProblem(toRosterChange(want), live);
+      if (policy !== undefined) throw new PublishError("USAGE", `--row ${selfAdminRow}: ${policy}. Nothing was sent`, { row: selfAdminRow, problem: policy, owners: live.owners.length, threshold: live.threshold.toString() });
       const c = buildSelfAdminCall(selfAdminRow, a, args, live.owners);
       const name = selfAdminRecordKey(selfAdminRow, c.data, nonce);
       const bundle = await (api.proposeTx ?? proposeTx)(handle, { to: a.safe, data: c.data, action: selfAdminRow, description: c.label });
