@@ -1,0 +1,1341 @@
+# docs/runbooks/contract-qa/releases/v0.10.1-onevault-safe-roster.yaml: a Safe roster rehearsal on the LIVE Deploy 4 fund system on Base 8453 (v0.10.0, live since 2026-11).
+# It rotates, expands and reduces the Safe's owners and changes its threshold, then puts the Safe back on its starting roster. No contract changes.
+# A full copy of template.yaml's steps, unchanged and in order, plus the steps this release adds, each `added: v0.10.1-onevault-safe-roster` and `flow: fund-roster`.
+# The release runs only the fund-roster flow on the twin and rehearsal targets (every step is onlyFor twin or rehearsal, so a production run is refused). scripts/runbook/validate-contract-qa.ts checks it; scripts/runbook/run.ts runs it.
+# The rc tag of the code is release/v0.10.1-rc.N-rehearsal (RC_TAG_PATTERN in publish-contracts/src/release-gate.ts, decision D4-13).
+release: v0.10.1-onevault-safe-roster
+template: contract-qa
+productionReady: false
+vaults: ["fund"]
+flows:
+  twin: ["fund-roster"]
+  rehearsal: ["fund-roster"]
+  production: ["fund-roster"]
+notes: |
+  What it does. The live Deploy 4 Safe (2 of 3, owners A, B and C of the sheet) goes through every roster change and back:
+  add NEW_D (2 of 4), raise the threshold (3 of 4), rotate NEW_D to NEW_E with swapOwner (D signs its own rotation), show D refused,
+  lower the threshold (3 of 4 to 2 of 4, E signs), remove NEW_E (2 of 3). NEW_D and NEW_E are throwaway keystores made in the run
+  (P0.69 on the Twin, P0.70 on 8453 with a typed passphrase). The real owners A, B and C are never rotated: losing one of them is not
+  a risk this run takes. The run ends where it started, which P2.64, P3.61 and the validator's rosterFlowProblems all require.
+
+  Tool. publish-contracts/src/safe/cli.ts roster actions (PR 2074): each change is one Safe transaction to the Safe itself, checked
+  before the proposal, again before each signature and the execute, against the Safe's own rules (GS201 to GS205) and the roster
+  policy (3+ owners, threshold 2 to N-1), and read back after the execute. P3.60 shows the policy refusals on the live Safe.
+
+  Signers. ownerSigner and ownerSigner2 are owners A and B as for every fund-flow Safe call. newOwnerSignerD and newOwnerSignerE
+  are keystore:{runDir}/roster-keys/NEW_D and NEW_E (on the Twin with :{runDir}/roster-keys.pass appended). On 8453 the operator
+  types the NEW_D/NEW_E passphrase at each of their signatures. The deployer pays every execute; the owners only sign.
+
+  After the run. The Safe nonce moved by 5. Owner A, B and C keys are unchanged. The throwaway keystores in {runDir}/roster-keys may be
+  deleted after the sign-off: neither key is an owner (P3.61).
+
+  Twin. Fork on {stageHost}, tunnelled to {tunnelPort}. The live Safe on the fork, signed by the live owner keystores with a passphrase file
+  (allowed on 918453 only).
+decisions:
+  - id: "D11-1"
+    question: "May a Safe roster change run on Base mainnet, and for which deployment kind?"
+    status: decided
+    answer: "Owner, 2026-12-02: test key rotation, multisig expansion and reduction in CI, and rehearse those rotations on the Base mainnet Deploy 4. The Safe CLI runs roster changes on 8453 for the rehearsal kind only; production 8453 stays closed (owner question 2)."
+    decidedOn: "2026-12-02"
+    ref: "PR 2074; docs/operations/contract-release-runbooks.md section 9"
+  - id: "D11-2"
+    question: "Which keys does the rehearsal rotate?"
+    status: decided
+    answer: "Decided by the coordinator from canon (reversible): only two throwaway owners made in the run, NEW_D and NEW_E. Owners A, B and C are never removed or swapped, so no real key is at risk and the Safe ends on its starting roster. The owner may override."
+    decidedOn: "2026-12-02"
+    ref: "docs/technical/security-model.md (Safe owners and threshold)"
+  - id: "D4-13"
+    question: "Which branch and tag satisfy the release gate for this run's tool code?"
+    status: decided
+    answer: "Branch releases-0.10.x and an annotated tag release/v0.10.1-rc.N-rehearsal on it."
+    decidedOn: "2026-12-02"
+    ref: "publish-contracts/src/release-gate.ts RC_TAG_PATTERN"
+recovery: |
+  Before P2.60 nothing is sent. Each roster step is one Safe transaction; a rerun reads the roster first, and a change already in
+  effect sends nothing (safe.roster.in_effect). A stopped run leaves the Safe on an intermediate roster that still meets the policy
+  (3 or 4 owners, threshold 2 or 3, owners A and B always among them): resume from the failed step, or put the Safe back by hand
+  with the same CLI actions (remove NEW_D or NEW_E, threshold 2). No timelock operation is scheduled by this run.
+scope:
+  - {pr: 2074, what: "Safe CLI roster actions (addOwner, removeOwner, swapOwner, changeThreshold, roster), the shared roster rules and policy, real-Safe CI", check: "P2.64-ros-reduce"}
+steps:
+  - id: "P0.01-runbook-valid"
+    standing: ["4.1"]
+    description: "The release runbook is the template plus additions, the sheet and target make sense, and a production run has no open owner decision"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bun", "scripts/runbook/validate-contract-qa.ts", "--release", "{release}", "--target", "{target}", "--runnable"]
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    flow: ["new", "upgrade"]
+  - id: "P0.02-run-dirs"
+    standing: ["4.3"]
+    description: "The run directory layout every later receipt and state file lives in; the run directory is outside the core checkout, which must stay clean"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["mkdir", "-p", "{runDir}/state", "{runDir}/journal", "{runDir}/go", "{runDir}/evidence", "{runDir}/manifests", "{runDir}/counts"]
+    expectExit: 0
+    receipts:
+      - {"dir": "{runDir}", "pattern": "state", "required": true}
+    irreversible: false
+    flow: ["new", "upgrade"]
+  - id: "P0.04-checkout"
+    standing: ["4.1"]
+    description: "The core checkout is clean and its HEAD is the DEPLOY_SHA (the CLI refuses anything else)"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bash", "-c", 'test -z "$(git status --porcelain)" && test "$(git rev-parse HEAD)" = "{coreSha}"']
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    flow: ["new", "upgrade"]
+  - id: "P0.05-install"
+    standing: ["4.1"]
+    description: "publish-contracts dependencies come from the committed lockfile"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bun", "install", "--frozen-lockfile", "--cwd", "publish-contracts"]
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    flow: ["new", "upgrade"]
+  - id: "P0.06-forge-build"
+    standing: ["4.1"]
+    description: "forge build succeeds at the DEPLOY_SHA"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["forge", "build"]
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    flow: ["new", "upgrade"]
+    maxMinutes: 30
+  - id: "P0.08-dependency-manifest"
+    standing: ["4.2"]
+    description: "The third-party dependency manifest for this release is recorded at the deploy block; run from the dev checkout, because it writes a file under deployments/ that would dirty the DEPLOY_SHA checkout"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bash", "{countsCheckout}/scripts/release/preflight-guards.sh", "--dependency-manifest", "8453:{release}"]
+    env:
+      DEPENDENCY_MANIFEST_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts:
+      - {"dir": "{countsCheckout}/deployments/dependency-manifests/8453", "pattern": "{release}.json", "required": true}
+    irreversible: false
+    flow: ["new", "upgrade"]
+    onlyFor: ["rehearsal", "production"]
+  - id: "P0.12-twin-fork"
+    standing: ["9"]
+    description: "The Twin chain (918453), a pinned lazy fork of Base, runs on the stage host (never on this machine): the host checkout is brought to the run's sha, port 8545 is checked free, the fork starts and is ready, an ssh tunnel brings it to {tunnelPort} here (reopened on every invocation), and its anvil.json is copied back"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["ssh", "-o", "BatchMode=yes", "{stageHost}", "export PATH=$HOME/.foundry/bin:$PATH; mkdir -p $HOME/{stageDir} && cd {stageCore} && git fetch -q origin && git checkout -q --detach {coreSha} && git submodule update -q --init --recursive && test -z \"$(git status --porcelain)\" && test \"$(git rev-parse HEAD)\" = {coreSha} && if test -s $HOME/{stageDir}/twin/anvil.json && (echo >/dev/tcp/127.0.0.1/8545) 2>/dev/null; then echo \"the fork on 8545 already runs\"; elif (echo >/dev/tcp/127.0.0.1/8545) 2>/dev/null; then echo \"port 8545 is busy on the stage host\" >&2; exit 70; else bun scripts/devnet/twin-fork.ts start --port 8545 --state-dir $HOME/{stageDir}/twin; fi"]
+      - ["ssh", "-o", "BatchMode=yes", "{stageHost}", "export PATH=$HOME/.foundry/bin:$PATH; cd {stageCore} && bun scripts/devnet/twin-fork.ts wait-ready --port 8545 --state-dir $HOME/{stageDir}/twin"]
+      - ["bash", "-c", "ssh -o BatchMode=yes -S {runDir}/tunnel-8545.sock -O check {stageHost} 2>/dev/null || { rm -f {runDir}/tunnel-8545.sock; ssh -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -f -N -M -S {runDir}/tunnel-8545.sock -L {tunnelPort}:127.0.0.1:8545 {stageHost}; }"]
+      - ["bash", "-c", "mkdir -p {runDir}/twin && scp -q {stageHost}:{stageDir}/twin/anvil.json {runDir}/twin/anvil.json"]
+    expectExit: 0
+    receipts:
+      - {"dir": "{runDir}/twin", "pattern": "anvil.json", "required": true}
+    irreversible: false
+    onlyFor: "twin"
+    refresh: true
+    maxMinutes: 15
+  - id: "P0.13-twin-keys"
+    standing: ["4.3"]
+    description: "Throwaway keystores for the deployer, pauser, emergency key and three Safe owners; the passphrase stays in a 0600 file; the public addresses become the sheet fragment"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bash", "-c", "umask 077 && head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n' > {runDir}/passphrase"]
+      - ["bash", "-c", "bun publish-contracts/src/rehearsal/cli.ts keys --dir {runDir}/keys --password-file {runDir}/passphrase --chain-id 918453 > {runDir}/fragment.env"]
+    expectExit: 0
+    receipts:
+      - {"dir": "{runDir}", "pattern": "fragment.env", "required": true}
+    irreversible: false
+    onlyFor: "twin"
+    gateAbsent: "{runDir}/fragment.env"
+  - id: "P0.15-sheet-merge"
+    standing: ["4.3"]
+    description: "The run sheet is the environment's committed sheet with the fragment's lines, through the real sheet parser"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bun", "publish-contracts/src/ci/merge-sheet.ts", "--template", "{sheetTemplate}", "--fragment", "{runDir}/fragment.env", "--out", "{sheet}"]
+    expectExit: 0
+    receipts:
+      - {"dir": "{runDir}", "pattern": "sheet.env", "required": true}
+    irreversible: false
+    onlyFor: ["twin", "rehearsal"]
+  - id: "P0.17-check-sheet"
+    standing: ["4.2", "4.10"]
+    description: "The sheet agrees with the environment: chain id, deployment kind, timelock delay band, 1 USDC seed, caps, and as many owner signer specs as Safe owners"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bun", "scripts/runbook/validate-contract-qa.ts", "--check-sheet", "{sheet}", "--target", "{target}", "--owner-signers", "{ownerSignerCount}"]
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    flow: ["new", "upgrade"]
+  - id: "P0.07-preflight-guards"
+    standing: ["4.2"]
+    description: "EIP-170 size gate and the zero timelock delay guard pass on the exact build artifacts"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bash", "scripts/release/preflight-guards.sh"]
+    env:
+      TIMELOCK_MIN_DELAY: "{sheet:TIMELOCK_MIN_DELAY}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+  - id: "P0.18-twin-fund"
+    standing: ["9"]
+    description: "Gas for every throwaway key and the real FiatToken balance of the deployer, on the Twin fork only"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bun", "publish-contracts/src/rehearsal/cli.ts", "fund-gas", "--rpc", "{rpcUrl}", "--sheet", "{sheet}"]
+      - ["bun", "publish-contracts/src/rehearsal/cli.ts", "fund-usdc", "--rpc", "{rpcUrl}", "--sheet", "{sheet}", "--usdc-units", "2000000000"]
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: "twin"
+  - id: "P0.19-funding"
+    standing: ["4.2"]
+    description: "The deployer holds 7 USDC. The most a run needs at once is 5.32 (the contract ceilings: rmRWA maxSlippageBps at most 500 on the buy and on the sale, its exit fee at most 100 bps, so a round trip through rmRWA loses at most 11 percent; rmUSDC and rmRWA redeem to USDC, rmPROTO redeemInKind pays in tokens). It is the 1 USDC seed, plus what the round before the rebalance does not return as USDC (1.1 in rmPROTO tokens: 1 redeemed in kind, and the router's rmPROTO leg of 2 USDC at the 500 bps of the vector in effect, on a new deployment the sheet's default; at most 0.11 lost on the 1 USDC rmRWA round trip; that vector sends nothing to rmRWA), plus either the 3 vault deposits held at once after it (5.21) or, once they are redeemed (another 1 in rmPROTO tokens, at most 0.11 on rmRWA), the 2 USDC router deposit (5.32). The receipt's vector only splits that last router deposit, so it does not move the floor. The 1.68 spare is margin. A run without the pre-rebalance round (production) needs 4.11. The ETH balance is advisory: below 0.005 ETH the step prints a warning and the run goes on (the gas the run burns is about 0.003 ETH; every send goes through cast at the network fee). The upgrade flow checks its own funding at P8.25"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bash", "-c", 'cast balance "{sheet:ADMIN_ADDRESS}" > {runDir}/state/deployer-eth']
+      - ["bash", "-c", "bun scripts/runbook/qa-assert.ts ge {state:deployer-eth} 5000000000000000 || echo 'advisory: the deployer holds less than 0.005 ETH, the gas a full run burns at a high network fee; the run goes on' >&2"]
+      - ["bash", "-c", 'cast call "{usdc}" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1 > {runDir}/state/deployer-usdc']
+      - ["bun", "scripts/runbook/qa-assert.ts", "ge", "{state:deployer-usdc}", "7000000"]
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    flow: "new"
+    onlyFor: ["rehearsal", "production"]
+    writes: ["deployer-eth", "deployer-usdc"]
+  - id: "P0.20-plan"
+    standing: ["3", "4.3"]
+    description: "The plan job: sheet, floors, chain id, release tag of the sheet's kind, committed frozen counts, green CI and core's config-check, with no signer"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bun", "publish-contracts/src/cli.ts", "--stage", "plan", "--chain", "{chainId}", "--rpc", "{rpcUrl}", "--sheet", "{sheet}", "--environment", "{environmentName}", "--core-sha", "{coreSha}", "--counts-dir", "{countsDir}", "--evidence", "{evidenceDir}", "{gate}"]
+    env:
+      GITHUB_TOKEN: "{env:GITHUB_TOKEN}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: ["rehearsal", "production"]
+  - id: "P0.21-dry-run"
+    standing: ["4.3"]
+    description: "Every deployer stage simulates in order on a blank local anvil and sends nothing"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bun", "publish-contracts/src/cli.ts", "publish", "--dry-run", "--chain", "{chainId}", "--rpc", "{rpcUrl}", "--sheet", "{sheet}", "--signer", "address:{sheet:ADMIN_ADDRESS}", "--environment", "{environmentName}", "--core-sha", "{coreSha}", "--counts-dir", "{countsDir}", "--evidence", "{runDir}/evidence-dry", "{gate}"]
+    env:
+      PUBLISH_MANIFEST_DIR: "{runDir}/manifests-dry"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: ["rehearsal", "production"]
+    maxMinutes: 60
+
+  # ── Phase 1, publish: stages 0 to 11. The first send of the run. ──
+  - id: "P0.60-ros-runbook-valid"
+    standing: ["4.1"]
+    description: "The release runbook is the template plus additions and runs the fund-roster flow on this target; a production run of it is refused (no fund-roster step runs in production)"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bun", "scripts/runbook/validate-contract-qa.ts", "--release", "{release}", "--target", "{target}", "--runnable"]
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    flow: "fund-roster"
+    onlyFor: ["twin", "rehearsal"]
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P0.61-ros-run-dirs"
+    standing: ["4.3"]
+    description: "The run directory, outside the core checkout: state, journal, go records, evidence, the run's copy of the Deploy 4 manifests, and the Safe bundles of the roster changes"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["mkdir", "-p", "{runDir}/state", "{runDir}/journal", "{runDir}/go", "{evidenceDir}", "{manifestDir}", "{runDir}/bundles"]
+    expectExit: 0
+    receipts:
+      - {"dir": "{runDir}", "pattern": "bundles", "required": true}
+    irreversible: false
+    flow: "fund-roster"
+    onlyFor: ["twin", "rehearsal"]
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P0.62-ros-checkout"
+    standing: ["4.1"]
+    description: "The tool checkout is clean and its HEAD is the run's sha: on 8453 the rc tag release/v0.10.1-rc.N-rehearsal, on the Twin the QA commit"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bash", "-c", "test -z \"$(git status --porcelain)\" && test \"$(git rev-parse HEAD)\" = \"{coreSha}\""]
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    flow: "fund-roster"
+    onlyFor: ["twin", "rehearsal"]
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P0.63-ros-install"
+    standing: ["4.1"]
+    description: "publish-contracts dependencies come from the committed lockfile"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bun", "install", "--frozen-lockfile", "--cwd", "publish-contracts"]
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    flow: "fund-roster"
+    onlyFor: ["twin", "rehearsal"]
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P0.64-ros-twin-fork-check"
+    standing: ["9"]
+    description: "On the Twin only: Foundry 1.8.5 here, the fork (chain 918453) runs on the stage host {stageHost} at the run's sha, and an ssh tunnel brings it to {tunnelPort}; the RPC answers 918453 and the live Deploy 4 Safe has code. A rerun finds the fork running and reopens a dead tunnel"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bash", "-c", "for t in forge cast anvil; do v=$($t --version | head -n 1); echo \"$v\"; echo \"$v\" | grep -q \" 1.8.5\" || { echo \"$t is not Foundry 1.8.5 on this machine (foundryup -u v1.8.5)\" >&2; exit 1; }; done"]
+      - ["ssh", "-o", "BatchMode=yes", "{stageHost}", "export PATH=$HOME/.foundry/bin:$PATH; mkdir -p $HOME/{stageDir} && cd {stageCore} && git fetch -q origin && git checkout -q --detach {coreSha} && git submodule update -q --init --recursive && test -z \"$(git status --porcelain)\" && test \"$(git rev-parse HEAD)\" = {coreSha} && if test -s $HOME/{stageDir}/twin/anvil.json && (echo >/dev/tcp/127.0.0.1/8545) 2>/dev/null; then echo \"the fork on 8545 already runs\"; elif (echo >/dev/tcp/127.0.0.1/8545) 2>/dev/null; then echo \"port 8545 is busy on the stage host\" >&2; exit 70; else bun scripts/devnet/twin-fork.ts start --port 8545 --state-dir $HOME/{stageDir}/twin; fi"]
+      - ["ssh", "-o", "BatchMode=yes", "{stageHost}", "export PATH=$HOME/.foundry/bin:$PATH; cd {stageCore} && bun scripts/devnet/twin-fork.ts wait-ready --port 8545 --state-dir $HOME/{stageDir}/twin"]
+      - ["bash", "-c", "ssh -o BatchMode=yes -S {runDir}/tunnel-8545.sock -O check {stageHost} 2>/dev/null || { rm -f {runDir}/tunnel-8545.sock; ssh -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -f -N -M -S {runDir}/tunnel-8545.sock -L {tunnelPort}:127.0.0.1:8545 {stageHost}; }"]
+      - ["bash", "-c", "mkdir -p {runDir}/twin && scp -q {stageHost}:{stageDir}/twin/anvil.json {runDir}/twin/anvil.json"]
+      - ["bash", "-c", "test \"$(cast chain-id)\" = 918453 && cast rpc anvil_nodeInfo > /dev/null && s=$(jq -r .safe {liveManifestDir}/safe.json) && test \"$(cast code \"$s\" | wc -c)\" -gt 100 && echo \"fork head $(cast block-number), Safe $s has code\""]
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts:
+      - {"dir": "{runDir}/twin", "pattern": "anvil.json", "required": true}
+    irreversible: false
+    refresh: true
+    flow: "fund-roster"
+    onlyFor: "twin"
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P0.65-ros-copy-record"
+    standing: ["4.3"]
+    description: "The live Deploy 4 manifests are COPIED into the run, never edited in place, and their sha256 is written so P3.61 proves the live record is unchanged at the end. On a rerun the run's own copy is kept"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bash", "-c", "test -s {liveManifestDir}/safe.json && test -s {liveManifestDir}/fund-timelock.json && jq -e '.system == \"fund\"' {liveEvidenceDir}/publish-run.json > /dev/null && (cd {liveManifestDir} && sha256sum *.json) > {runDir}/live-manifests.sha256 && cp {liveManifestDir}/*.json {manifestDir}/"]
+    expectExit: 0
+    receipts:
+      - {"dir": "{manifestDir}", "pattern": "safe.json", "required": true}
+    irreversible: false
+    gateAbsent: "{manifestDir}/safe.json"
+    flow: "fund-roster"
+    onlyFor: ["twin", "rehearsal"]
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P0.66-ros-twin-chain-ids"
+    standing: ["9"]
+    description: "On the Twin only: the run's manifest copies name the Twin chain (918453) the fork answers with, as every fund tool checks. The live record is not touched"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bash", "-c", "for f in {manifestDir}/*.json; do jq 'if has(\"chain_id\") then .chain_id = 918453 else . end' \"$f\" > \"$f.tmp\" && mv \"$f.tmp\" \"$f\"; done && jq -e '.chain_id == 918453' {manifestDir}/safe.json > /dev/null"]
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    flow: "fund-roster"
+    onlyFor: "twin"
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P0.67-ros-sheet"
+    standing: ["4.3", "4.10"]
+    description: "The run sheet is the live Deploy 4 run sheet ({liveSheet}); on the Twin CHAIN_ID and EXPECTED_CHAIN_ID become 918453. Its SAFE_OWNERS and SAFE_THRESHOLD are the roster the run starts from and must end on"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["cp", "{liveSheet}", "{sheet}"]
+      - ["bash", "-c", "if test \"{target}\" = twin; then sed -i -e \"s/^CHAIN_ID=.*/CHAIN_ID=918453/\" -e \"s/^EXPECTED_CHAIN_ID=.*/EXPECTED_CHAIN_ID=918453/\" {sheet}; fi; grep -qx \"CHAIN_ID={chainId}\" {sheet} && grep -q \"^SAFE_OWNERS=\" {sheet} && grep -qx \"SAFE_THRESHOLD=2\" {sheet}"]
+    expectExit: 0
+    receipts:
+      - {"dir": "{runDir}", "pattern": "sheet.env", "required": true}
+    irreversible: false
+    flow: "fund-roster"
+    onlyFor: ["twin", "rehearsal"]
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P0.68-ros-roster-before"
+    standing: ["4.10"]
+    description: "The live Safe holds exactly the sheet's roster before anything is sent: the sheet's three owners at threshold 2. A rerun after the cycle finds the same roster, since the cycle ends on it"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bun", "publish-contracts/src/safe/cli.ts", "roster", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--safe", "{m:safe.safe}", "--expect-owners", "{sheet:SAFE_OWNERS}", "--expect-threshold", "{sheet:SAFE_THRESHOLD}"]
+      - ["bash", "-c", "test \"$(echo {sheet:SAFE_OWNERS} | tr ',' '\\n' | grep -c .)\" = 3"]
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    refresh: true
+    flow: "fund-roster"
+    onlyFor: ["twin", "rehearsal"]
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P0.69-ros-new-keys-twin"
+    standing: ["4.10"]
+    description: "On the Twin only: two throwaway owner keystores, NEW_D (the expansion) and NEW_E (D's rotated key), under a passphrase file the Twin allows. Their addresses are state; no key or passphrase is printed"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bash", "-c", "umask 077 && head -c 32 /dev/urandom | base64 > {runDir}/roster-keys.pass && bun publish-contracts/src/rehearsal/cli.ts keys --dir {runDir}/roster-keys --password-file {runDir}/roster-keys.pass --names NEW_D,NEW_E > {runDir}/roster-keys.txt && sed -n 's/^NEW_D=//p' {runDir}/roster-keys.txt > {runDir}/state/new-owner-d && sed -n 's/^NEW_E=//p' {runDir}/roster-keys.txt > {runDir}/state/new-owner-e && test -s {runDir}/state/new-owner-d && test -s {runDir}/state/new-owner-e"]
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    gateAbsent: "{runDir}/state/new-owner-e"
+    writes: ["new-owner-d", "new-owner-e"]
+    flow: "fund-roster"
+    onlyFor: "twin"
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P0.70-ros-new-keys-8453"
+    standing: ["4.10"]
+    description: "On 8453 only: the same two throwaway owner keystores, NEW_D and NEW_E, under a passphrase typed at the hidden prompt and kept in memory only (no passphrase file signs for a Safe owner on 8453). The operator types the same passphrase whenever D or E signs. Their addresses are state"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bash", "-c", "bun publish-contracts/src/rehearsal/cli.ts keys --dir {runDir}/roster-keys --names NEW_D,NEW_E > {runDir}/roster-keys.txt && sed -n 's/^NEW_D=//p' {runDir}/roster-keys.txt > {runDir}/state/new-owner-d && sed -n 's/^NEW_E=//p' {runDir}/roster-keys.txt > {runDir}/state/new-owner-e && test -s {runDir}/state/new-owner-d && test -s {runDir}/state/new-owner-e"]
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    gateAbsent: "{runDir}/state/new-owner-e"
+    writes: ["new-owner-d", "new-owner-e"]
+    flow: "fund-roster"
+    onlyFor: "rehearsal"
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P0.71-ros-new-keys-check"
+    standing: ["4.10"]
+    description: "NEW_D and NEW_E are two new addresses: neither is a Safe owner, the deployer, the emergency key or the keeper, and their signer specs ({newOwnerSignerD}, {newOwnerSignerE}) name their keystores"
+    host: "control"
+    phase: 0
+    cmds:
+      - ["bash", "-c", "d=$(cat {runDir}/state/new-owner-d | tr A-F a-f); e=$(cat {runDir}/state/new-owner-e | tr A-F a-f); test \"$d\" != \"$e\" && for x in $(echo {sheet:SAFE_OWNERS},{sheet:ADMIN_ADDRESS},{sheet:EMERGENCY_ADDRESS},{sheet:KEEPER_ADDRESS} | tr ',' ' ' | tr A-F a-f); do test \"$x\" != \"$d\" && test \"$x\" != \"$e\" || { echo \"a new owner key collides with $x\" >&2; exit 1; }; done && echo \"{newOwnerSignerD}\" | grep -q '{runDir}/roster-keys/NEW_D' && echo \"{newOwnerSignerE}\" | grep -q '{runDir}/roster-keys/NEW_E'"]
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    flow: "fund-roster"
+    onlyFor: ["twin", "rehearsal"]
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P1.50-record-go"
+    standing: ["4.3"]
+    description: "The publish go is written by the run: the sha, the environment and the hash of the merged sheet it proceeds with, and the nonce of the deployer and the emergency key, so the report can prove every transaction they send from here on is one a step journaled. Starting the run is the go"
+    host: "control"
+    phase: 1
+    cmds:
+      - ["bun", "scripts/runbook/run-record.ts", "go", "--kind", "publish", "--run-dir", "{runDir}", "--sha", "{coreSha}", "--target", "{target}", "--sheet", "{sheet}", "--rpc", "{rpcUrl}", "--sender", "{sheet:ADMIN_ADDRESS},{sheet:EMERGENCY_ADDRESS}", "--evidence-dir", "{evidenceDir}"]
+    expectExit: 0
+    receipts:
+      - {"dir": "{runDir}/go", "pattern": "publish.json", "required": true}
+    irreversible: false
+    flow: ["new", "upgrade"]
+  - id: "P1.02-publish"
+    standing: ["4.3"]
+    description: "Safe, libs, vault, registry, router, ic-policy, governance, proto, rwa, hard, prove-control signed by every owner, then the timelock handover; each stage matches its frozen count"
+    host: "control"
+    phase: 1
+    cmds:
+      - ["bun", "publish-contracts/src/cli.ts", "publish", "{common}", "{owners}", "{gate}"]
+    env:
+      PUBLISH_MANIFEST_DIR: "{manifestDir}"
+      YES: "{yes}"
+    expectExit: 0
+    receipts:
+      - {"dir": "{evidenceDir}", "pattern": "publish-run.json", "required": true}
+      - {"dir": "{manifestDir}", "pattern": "timelock.json", "required": true}
+    irreversible: true
+    notBefore: {"afterStep": "P1.50-record-go", "hours": 0}
+    maxMinutes: 180
+  - id: "P1.04-twin-counts"
+    standing: ["3"]
+    description: "The Twin run measured and wrote the per-stage counts for the sha"
+    host: "control"
+    phase: 1
+    cmds:
+      - ["test", "-s", "{countsDir}/{coreSha}.json"]
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: "twin"
+
+  # ── Phase 2, verify: the pre-govern state. All three vaults deploy paused. ──
+  - id: "P1.60-ros-record-go"
+    standing: ["4.3"]
+    description: "Records the go: the sha, the target, the run sheet's hash and the deployer's nonce (it pays every execute), so the report can prove every later send was journaled. On 8453 it runs only after the owner's go"
+    host: "control"
+    phase: 1
+    cmds:
+      - ["bun", "scripts/runbook/run-record.ts", "go", "--kind", "publish", "--run-dir", "{runDir}", "--sha", "{coreSha}", "--target", "{target}", "--sheet", "{sheet}", "--rpc", "{rpcUrl}", "--sender", "{sheet:ADMIN_ADDRESS}", "--evidence-dir", "{evidenceDir}"]
+    expectExit: 0
+    receipts:
+      - {"dir": "{runDir}/go", "pattern": "publish.json", "required": true}
+    irreversible: false
+    notBefore: {"afterStep": "P0.71-ros-new-keys-check", "hours": 0}
+    flow: "fund-roster"
+    onlyFor: ["twin", "rehearsal"]
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P2.01-verify-pre-govern"
+    standing: ["4.3"]
+    description: "Stage 12 reads the chain, not the manifests: roles, Safe, timelock, per-vault rules, the deployer nonce. A failure pauses all three vaults and exits 13"
+    host: "control"
+    phase: 2
+    cmds:
+      - ["bun", "publish-contracts/src/cli.ts", "verify", "{common}", "{gate}"]
+    env:
+      PUBLISH_MANIFEST_DIR: "{manifestDir}"
+      YES: "{yes}"
+    expectExit: 0
+    receipts:
+      - {"dir": "{evidenceDir}", "pattern": "isomorphism-{chainId}.json", "required": true}
+    irreversible: false
+    maxMinutes: 60
+  - id: "P2.60-ros-expand"
+    standing: ["4.10"]
+    description: "Expansion: the Safe adds NEW_D at threshold 2 (2 of 3 becomes 2 of 4), one Safe transaction to the Safe itself, signed by two owners. The roster reads back as the sheet's owners plus D at 2"
+    host: "control"
+    phase: 2
+    cmds:
+      - ["bun", "publish-contracts/src/safe/cli.ts", "propose", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--safe", "{m:safe.safe}", "--action", "addOwner", "--owner", "{state:new-owner-d}", "--threshold", "2", "--out", "{runDir}/bundles/roster-1-add-d.json", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "sign", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--bundle", "{runDir}/bundles/roster-1-add-d.json", "--signer", "{ownerSigner}", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "sign", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--bundle", "{runDir}/bundles/roster-1-add-d.json", "--signer", "{ownerSigner2}", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "execute", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--bundle", "{runDir}/bundles/roster-1-add-d.json", "--signer", "{signer}", "{safefee}", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "roster", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--safe", "{m:safe.safe}", "--expect-owners", "{sheet:SAFE_OWNERS},{state:new-owner-d}", "--expect-threshold", "2"]
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: true
+    notBefore: {"afterStep": "P1.60-ros-record-go", "hours": 0}
+    signersOnCall: "Safe owners ownerSigner and ownerSigner2 of the run (threshold 2), the deployer as gas payer"
+    executionWindow: "Immediate: a roster change has no timelock delay; it executes in the same step"
+    flow: "fund-roster"
+    onlyFor: ["twin", "rehearsal"]
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P2.61-ros-raise"
+    standing: ["4.10"]
+    description: "Threshold raise: 2 of 4 becomes 3 of 4, signed by two owners at the current threshold. The roster reads back at 3"
+    host: "control"
+    phase: 2
+    cmds:
+      - ["bun", "publish-contracts/src/safe/cli.ts", "propose", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--safe", "{m:safe.safe}", "--action", "changeThreshold", "--threshold", "3", "--out", "{runDir}/bundles/roster-2-threshold-3.json", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "sign", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--bundle", "{runDir}/bundles/roster-2-threshold-3.json", "--signer", "{ownerSigner}", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "sign", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--bundle", "{runDir}/bundles/roster-2-threshold-3.json", "--signer", "{ownerSigner2}", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "execute", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--bundle", "{runDir}/bundles/roster-2-threshold-3.json", "--signer", "{signer}", "{safefee}", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "roster", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--safe", "{m:safe.safe}", "--expect-owners", "{sheet:SAFE_OWNERS},{state:new-owner-d}", "--expect-threshold", "3"]
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: true
+    notBefore: {"afterStep": "P2.60-ros-expand", "hours": 0}
+    signersOnCall: "Safe owners ownerSigner and ownerSigner2 of the run (threshold 2), the deployer as gas payer"
+    executionWindow: "Immediate: a roster change has no timelock delay; it executes in the same step"
+    flow: "fund-roster"
+    onlyFor: ["twin", "rehearsal"]
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P2.62-ros-rotate"
+    standing: ["4.10"]
+    description: "Key rotation: swapOwner replaces NEW_D with NEW_E in one transaction, signed by three owners at threshold 3, D among them (the outgoing key signs its own rotation). The roster reads back with E in D's place at 3"
+    host: "control"
+    phase: 2
+    cmds:
+      - ["bun", "publish-contracts/src/safe/cli.ts", "propose", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--safe", "{m:safe.safe}", "--action", "swapOwner", "--old-owner", "{state:new-owner-d}", "--new-owner", "{state:new-owner-e}", "--out", "{runDir}/bundles/roster-3-swap-d-e.json", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "sign", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--bundle", "{runDir}/bundles/roster-3-swap-d-e.json", "--signer", "{ownerSigner}", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "sign", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--bundle", "{runDir}/bundles/roster-3-swap-d-e.json", "--signer", "{ownerSigner2}", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "sign", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--bundle", "{runDir}/bundles/roster-3-swap-d-e.json", "--signer", "{newOwnerSignerD}", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "execute", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--bundle", "{runDir}/bundles/roster-3-swap-d-e.json", "--signer", "{signer}", "{safefee}", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "roster", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--safe", "{m:safe.safe}", "--expect-owners", "{sheet:SAFE_OWNERS},{state:new-owner-e}", "--expect-threshold", "3"]
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: true
+    notBefore: {"afterStep": "P2.61-ros-raise", "hours": 0}
+    signersOnCall: "Safe owners ownerSigner, ownerSigner2 and NEW_D (newOwnerSignerD, threshold 3), the deployer as gas payer"
+    executionWindow: "Immediate: a roster change has no timelock delay; it executes in the same step"
+    flow: "fund-roster"
+    onlyFor: ["twin", "rehearsal"]
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P2.63-ros-lower"
+    standing: ["4.10"]
+    description: "The rotated-out key is refused: NEW_D can no longer sign (the Safe CLI refuses it as NOT_OWNER). Threshold lower: 3 of 4 becomes 2 of 4, signed by three owners, E among them (the rotated-in key signs). The roster reads back at 2"
+    host: "control"
+    phase: 2
+    cmds:
+      - ["bun", "publish-contracts/src/safe/cli.ts", "propose", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--safe", "{m:safe.safe}", "--action", "changeThreshold", "--threshold", "2", "--out", "{runDir}/bundles/roster-4-threshold-2.json", "--deployment-kind", "{deploymentKind}"]
+      - ["bash", "-c", "if bun publish-contracts/src/safe/cli.ts sign --rpc {rpcUrl} --chain-id {chainId} --bundle {runDir}/bundles/roster-4-threshold-2.json --signer {newOwnerSignerD} --deployment-kind {deploymentKind} 2> >(tee {runDir}/roster-d-refused.err >&2); then echo 'NEW_D still signs after its rotation' >&2; exit 1; fi; grep -q NOT_OWNER {runDir}/roster-d-refused.err && echo 'NEW_D refused: NOT_OWNER'"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "sign", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--bundle", "{runDir}/bundles/roster-4-threshold-2.json", "--signer", "{ownerSigner}", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "sign", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--bundle", "{runDir}/bundles/roster-4-threshold-2.json", "--signer", "{ownerSigner2}", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "sign", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--bundle", "{runDir}/bundles/roster-4-threshold-2.json", "--signer", "{newOwnerSignerE}", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "execute", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--bundle", "{runDir}/bundles/roster-4-threshold-2.json", "--signer", "{signer}", "{safefee}", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "roster", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--safe", "{m:safe.safe}", "--expect-owners", "{sheet:SAFE_OWNERS},{state:new-owner-e}", "--expect-threshold", "2"]
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: true
+    notBefore: {"afterStep": "P2.62-ros-rotate", "hours": 0}
+    signersOnCall: "Safe owners ownerSigner, ownerSigner2 and NEW_E (newOwnerSignerE, threshold 3), the deployer as gas payer"
+    executionWindow: "Immediate: a roster change has no timelock delay; it executes in the same step"
+    flow: "fund-roster"
+    onlyFor: ["twin", "rehearsal"]
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P2.64-ros-reduce"
+    standing: ["4.10"]
+    description: "Reduction: the Safe removes NEW_E at threshold 2 (2 of 4 becomes 2 of 3), signed by two owners. The Safe is back on the sheet's roster, read back against SAFE_OWNERS and SAFE_THRESHOLD"
+    host: "control"
+    phase: 2
+    cmds:
+      - ["bun", "publish-contracts/src/safe/cli.ts", "propose", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--safe", "{m:safe.safe}", "--action", "removeOwner", "--owner", "{state:new-owner-e}", "--threshold", "2", "--out", "{runDir}/bundles/roster-5-remove-e.json", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "sign", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--bundle", "{runDir}/bundles/roster-5-remove-e.json", "--signer", "{ownerSigner}", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "sign", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--bundle", "{runDir}/bundles/roster-5-remove-e.json", "--signer", "{ownerSigner2}", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "execute", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--bundle", "{runDir}/bundles/roster-5-remove-e.json", "--signer", "{signer}", "{safefee}", "--deployment-kind", "{deploymentKind}"]
+      - ["bun", "publish-contracts/src/safe/cli.ts", "roster", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--safe", "{m:safe.safe}", "--expect-owners", "{sheet:SAFE_OWNERS}", "--expect-threshold", "{sheet:SAFE_THRESHOLD}"]
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: true
+    notBefore: {"afterStep": "P2.63-ros-lower", "hours": 0}
+    signersOnCall: "Safe owners ownerSigner and ownerSigner2 of the run (threshold 2), the deployer as gas payer"
+    executionWindow: "Immediate: a roster change has no timelock delay; it executes in the same step"
+    flow: "fund-roster"
+    onlyFor: ["twin", "rehearsal"]
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P3.01-govern-schedule"
+    standing: ["4.3"]
+    description: "Stage 13 schedules the four vault unpauses through the real Safe, one timelock operation each, in one sitting; on 8453 it exits 15 with the resume command"
+    host: "control"
+    phase: 3
+    cmds:
+      - ["bun", "publish-contracts/src/cli.ts", "govern", "{common}", "{owners}", "{gate}", "{wait}"]
+    env:
+      PUBLISH_MANIFEST_DIR: "{manifestDir}"
+      YES: "{yes}"
+    expectExit: [0, 15]
+    receipts:
+      - {"dir": "{evidenceDir}", "pattern": "publish-run.json", "required": true}
+    irreversible: false
+    maxMinutes: 60
+  - id: "P3.02-govern-execute"
+    standing: ["4.3"]
+    description: "After the timelock delay the same command executes the four unpauses and reads depositsPaused back; every printed row has a transaction hash and status 1"
+    host: "control"
+    phase: 3
+    cmds:
+      - ["bun", "publish-contracts/src/cli.ts", "govern", "{common}", "{owners}", "{gate}", "{wait}"]
+    env:
+      PUBLISH_MANIFEST_DIR: "{manifestDir}"
+      YES: "{yes}"
+    expectExit: 0
+    receipts:
+      - {"dir": "{evidenceDir}", "pattern": "publish-run.json", "required": true}
+    irreversible: false
+    notBefore: {"afterStep": "P3.01-govern-schedule", "hours": "timelockDelay"}
+    maxMinutes: 60
+  - id: "P3.03-submitter-safe"
+    standing: ["4.10"]
+    description: "The consensus receipt submitter is a second SafeL2 1.4.1 multisig, with the governing Safe's owners and a different salt, never a key"
+    host: "control"
+    phase: 3
+    cmds:
+      - ["bun", "publish-contracts/src/safe/cli.ts", "create", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--owners", "{sheet:SAFE_OWNERS}", "--threshold", "2", "--signer", "{signer}", "--salt-nonce", "{submitterSaltNonce}", "--yes", "--out", "{runDir}/submitter-safe.json"]
+      - ["bash", "-c", "jq -r .safe {runDir}/submitter-safe.json > {runDir}/state/submitter-safe"]
+    env:
+      ADMIN_ADDRESS: "{sheet:ADMIN_ADDRESS}"
+      PAUSER_ADDRESS: "{sheet:PAUSER_ADDRESS}"
+      EMERGENCY_ADDRESS: "{sheet:EMERGENCY_ADDRESS}"
+    expectExit: 0
+    receipts:
+      - {"dir": "{runDir}", "pattern": "submitter-safe.json", "required": true}
+    irreversible: false
+    onlyFor: ["twin", "rehearsal"]
+    gateAbsent: "{runDir}/state/submitter-safe"
+    writes: ["submitter-safe"]
+  - id: "P3.04-register-submitter-schedule"
+    standing: ["4.10"]
+    description: "The governing Safe schedules ONE delayed timelock call, receipt.grantRole(RECEIPT_SUBMITTER_ROLE, the submitter Safe), after the submitter is checked as a canonical SafeL2 1.4.1 multisig"
+    host: "control"
+    phase: 3
+    cmds:
+      - ["bun", "publish-contracts/src/cli.ts", "govern", "--row", "register-submitter", "--submitter", "{state:submitter-safe}", "{common}", "{owners}", "{gate}", "{wait}"]
+    env:
+      PUBLISH_MANIFEST_DIR: "{manifestDir}"
+      YES: "{yes}"
+    expectExit: [0, 15]
+    receipts: []
+    irreversible: false
+    onlyFor: ["twin", "rehearsal"]
+    maxMinutes: 60
+  - id: "P3.05-register-submitter-execute"
+    standing: ["4.10"]
+    description: "After the delay the call executes and RECEIPT_SUBMITTER_ROLE reads back for the submitter Safe"
+    host: "control"
+    phase: 3
+    cmds:
+      - ["bun", "publish-contracts/src/cli.ts", "govern", "--row", "register-submitter", "--submitter", "{state:submitter-safe}", "{common}", "{owners}", "{gate}", "{wait}"]
+    env:
+      PUBLISH_MANIFEST_DIR: "{manifestDir}"
+      YES: "{yes}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: ["twin", "rehearsal"]
+    notBefore: {"afterStep": "P3.04-register-submitter-schedule", "hours": "timelockDelay"}
+    maxMinutes: 60
+
+  # ── Phase 4, verify again: the post-govern state. ──
+  - id: "P3.60-ros-policy-refusals"
+    standing: ["4.10"]
+    description: "The roster policy refuses, sending nothing: a reduction below 3 owners (the sheet's third owner removed), a threshold equal to the owner count and a threshold of 1. No bundle is written and the Safe nonce is the same before and after"
+    host: "control"
+    phase: 3
+    cmds:
+      - ["bash", "-c", "cast call {m:safe.safe} 'nonce()(uint256)' > {runDir}/roster-nonce-before"]
+      - ["bash", "-c", "if bun publish-contracts/src/safe/cli.ts propose --rpc {rpcUrl} --chain-id {chainId} --safe {m:safe.safe} --action removeOwner --owner $(echo {sheet:SAFE_OWNERS} | cut -d, -f3) --threshold 2 --out {runDir}/bundles/refused.json --deployment-kind {deploymentKind} 2> {runDir}/roster-refused.err; then echo 'the roster policy accepted removeOwner' >&2; exit 1; fi; grep -q ROSTER_INVALID {runDir}/roster-refused.err || { cat {runDir}/roster-refused.err >&2; exit 1; }; echo 'refused: removeOwner --owner $(echo {sheet:SAFE_OWNERS} | cut -d, -f3) --threshold 2'"]
+      - ["bash", "-c", "if bun publish-contracts/src/safe/cli.ts propose --rpc {rpcUrl} --chain-id {chainId} --safe {m:safe.safe} --action changeThreshold --threshold 3 --out {runDir}/bundles/refused.json --deployment-kind {deploymentKind} 2> {runDir}/roster-refused.err; then echo 'the roster policy accepted changeThreshold' >&2; exit 1; fi; grep -q ROSTER_INVALID {runDir}/roster-refused.err || { cat {runDir}/roster-refused.err >&2; exit 1; }; echo 'refused: changeThreshold --threshold 3'"]
+      - ["bash", "-c", "if bun publish-contracts/src/safe/cli.ts propose --rpc {rpcUrl} --chain-id {chainId} --safe {m:safe.safe} --action changeThreshold --threshold 1 --out {runDir}/bundles/refused.json --deployment-kind {deploymentKind} 2> {runDir}/roster-refused.err; then echo 'the roster policy accepted changeThreshold' >&2; exit 1; fi; grep -q ROSTER_INVALID {runDir}/roster-refused.err || { cat {runDir}/roster-refused.err >&2; exit 1; }; echo 'refused: changeThreshold --threshold 1'"]
+      - ["bash", "-c", "test ! -e {runDir}/bundles/refused.json && test \"$(cast call {m:safe.safe} 'nonce()(uint256)')\" = \"$(cat {runDir}/roster-nonce-before)\""]
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    flow: "fund-roster"
+    onlyFor: ["twin", "rehearsal"]
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P3.61-ros-final"
+    standing: ["4.5", "4.10"]
+    description: "The end state: the Safe holds the sheet's roster, neither throwaway key is an owner, no module or guard was set, every roster bundle of the run recorded its execution, and the live Deploy 4 record is byte for byte what P0.65 copied"
+    host: "control"
+    phase: 3
+    cmds:
+      - ["bun", "publish-contracts/src/safe/cli.ts", "roster", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--safe", "{m:safe.safe}", "--expect-owners", "{sheet:SAFE_OWNERS}", "--expect-threshold", "{sheet:SAFE_THRESHOLD}"]
+      - ["bash", "-c", "s={m:safe.safe}; for k in {state:new-owner-d} {state:new-owner-e}; do test \"$(cast call $s 'isOwner(address)(bool)' $k)\" = false || { echo \"$k is still an owner\" >&2; exit 1; }; done; test \"$(cast call $s 'getModulesPaginated(address,uint256)(address[],address)' 0x0000000000000000000000000000000000000001 10 | head -n 1)\" = '[]' && test \"$(cast to-dec $(cast storage $s $(cast keccak guard_manager.guard.address)))\" = 0 && for b in {runDir}/bundles/roster-*.json; do jq -e '.executed.tx_hash' \"$b\" > /dev/null || { echo \"$b has no execution\" >&2; exit 1; }; done && (cd {liveManifestDir} && sha256sum -c --quiet {runDir}/live-manifests.sha256) && echo 'roster restored, no module, no guard, live record unchanged'"]
+      - ["bash", "-c", "mkdir -p {evidenceDir}/roster && cp {runDir}/bundles/roster-*.json {evidenceDir}/roster/"]
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts:
+      - {"dir": "{evidenceDir}/roster", "pattern": "roster-5-remove-e.json", "required": true}
+    irreversible: false
+    flow: "fund-roster"
+    onlyFor: ["twin", "rehearsal"]
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P4.01-verify-post-govern"
+    standing: ["4.3"]
+    description: "Stage 12 again: all four unpause rows executed, all four vaults read depositsPaused false; a manifest that disagrees with the chain fails closed"
+    host: "control"
+    phase: 4
+    cmds:
+      - ["bun", "publish-contracts/src/cli.ts", "verify", "{common}", "{gate}"]
+    env:
+      PUBLISH_MANIFEST_DIR: "{manifestDir}"
+      YES: "{yes}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    maxMinutes: 60
+  # ── Phase 5, the consensus receipt: recorded by the submitter Safe, then APPLIED by the governing Safe through the timelock (runbook 4.9). ──
+  - id: "P5.00-receipt-payload"
+    standing: ["4.10"]
+    description: "The Twin's receipt payload: the real production envelope with the three-vault vector USDC 8000, PROTO 1000, RWA 1000 (agent_tokens 0, ADR-0017), written by the run. It weights every vault, so the post-rebalance router deposit routes into all three (three legs, within its 8,400,000 gas: 400,000 plus 2,550,000 per leg), and it differs from the sheet's default vector (9500, 500, 0), so applying it changes the router split the run checks (P5.05, P6.32). On 8453 the operator passes the receipt the canonical route serves as {receiptFile}; a receipt that weights agent_tokens is refused by apply-receipt and the run stops"
+    host: "control"
+    phase: 5
+    cmds:
+      - ["bun", "scripts/runbook/receipt-payload.ts", "--out", "{receiptFile}", "--weights", "USDC:8000,PROTO:1000,RWA:1000"]
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: "twin"
+  - id: "P5.01-receipt-offline"
+    standing: ["4.10"]
+    description: "The receipt id and the payload digest come from the one shared definition, never a plain keccak256 of the file"
+    host: "control"
+    phase: 5
+    cmds:
+      - ["bash", "-c", "bun scripts/runbook/qa-assert.ts receipt-id {receiptFile} > {runDir}/state/receipt-id"]
+      - ["bash", "-c", "bun scripts/runbook/qa-assert.ts receipt-digest {receiptFile} > {runDir}/state/receipt-digest"]
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: ["twin", "rehearsal"]
+    writes: ["receipt-id", "receipt-digest"]
+  # ── Issue 1984: the round BEFORE the router rebalance. P5.03 applies the receipt, which is the rebalance (publish-contracts/src/govern.ts); ADR-0003 routes only NEW
+  # deposits by the new vector, so a run deposits, routes and redeems on the vector in effect first, then again on the receipt's vector in phase 6. These steps run where
+  # P5.03 runs, and before the receipt is recorded, so a receipt that would not change the split stops the run before anything irreversible. They write pre-* state only. ──
+  - id: "P5.05-receipt-changes-split"
+    standing: ["4.4", "4.9"]
+    description: "Before the rebalance the router's effective weights, whatever votedWeightsActive reads (on a new deployment the sheet's default vector; the runbook never clears a vector, issue 1980), are saved as the pre-rebalance vector; the receipt about to be recorded weights the vaults differently from that vector, so applying it changes the split the router deposits follow"
+    host: "control"
+    phase: 5
+    cmds:
+      - ["bash", "-c", 'cast call "{m:router.router}" "getEffectiveWeights()(address[],uint256[])" > {runDir}/state/pre-router-weights && cat {runDir}/state/pre-router-weights']
+      - ["bun", "scripts/runbook/qa-assert.ts", "receipt-changes-split", "{receiptFile}", "{runDir}/state/pre-router-weights"]
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: ["twin", "rehearsal"]
+    writes: ["pre-router-weights"]
+  - id: "P5.10-pre-deposit-rmusdc"
+    standing: ["4.3", "4.4"]
+    description: "Before the rebalance, 1 USDC into rmUSDC at the 2,500,000 gas limit; the shares it minted (the balance after less the balance before) equal previewDeposit within 0.5 percent"
+    host: "control"
+    phase: 5
+    cmds:
+      - ["bash", "-c", 'cast call "{m:vault.vault}" "previewDeposit(uint256)(uint256)" 1000000 | cut -d" " -f1 > {runDir}/state/pre-preview-USDC']
+      - ["bash", "-c", 'cast call "{m:vault.vault}" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1 > {runDir}/state/pre-balance0-USDC']
+      - ["bash", "scripts/runbook/cast-send.sh", "{m:vault.usdc}", "approve(address,uint256)", "{m:vault.vault}", "1000000", "{cast}"]
+      - ["bash", "scripts/runbook/cast-send.sh", "{m:vault.vault}", "deposit(uint256,address)", "1000000", "{sheet:ADMIN_ADDRESS}", "--gas-limit", "2500000", "{cast}"]
+      - ["bash", "-c", 'cast call "{m:vault.vault}" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1 > {runDir}/state/pre-balance1-USDC']
+      - ["bash", "-c", "bun scripts/runbook/qa-assert.ts sub {state:pre-balance1-USDC} {state:pre-balance0-USDC} > {runDir}/state/pre-shares-USDC"]
+      - ["bun", "scripts/runbook/qa-assert.ts", "within-bps", "{state:pre-shares-USDC}", "{state:pre-preview-USDC}", "50"]
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: ["twin", "rehearsal"]
+    writes: ["pre-preview-USDC", "pre-balance0-USDC", "pre-balance1-USDC", "pre-shares-USDC"]
+    exercises: "vault-deposit"
+  - id: "P5.11-pre-deposit-rmproto"
+    standing: ["4.3", "4.4"]
+    description: "Before the rebalance, 1 USDC into rmPROTO; the shares it minted are at least previewDeposit and above it by no more than the maxSlippageBps haircut plus the same slippage in the depositor's favour, because a swap can beat the oracle price (issue 1990)"
+    host: "control"
+    phase: 5
+    cmds:
+      - ["bash", "-c", 'cast call "{m:protocol-asset-vault.vault}" "previewDeposit(uint256)(uint256)" 1000000 | cut -d" " -f1 > {runDir}/state/pre-preview-PROTO']
+      - ["bash", "-c", 'cast call "{m:protocol-asset-vault.vault}" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1 > {runDir}/state/pre-balance0-PROTO']
+      - ["bash", "scripts/runbook/cast-send.sh", "{m:vault.usdc}", "approve(address,uint256)", "{m:protocol-asset-vault.vault}", "1000000", "{cast}"]
+      - ["bash", "scripts/runbook/cast-send.sh", "{m:protocol-asset-vault.vault}", "deposit(uint256,address)", "1000000", "{sheet:ADMIN_ADDRESS}", "--gas-limit", "5000000", "{cast}"]
+      - ["bash", "-c", 'cast call "{m:protocol-asset-vault.vault}" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1 > {runDir}/state/pre-balance1-PROTO']
+      - ["bash", "-c", "bun scripts/runbook/qa-assert.ts sub {state:pre-balance1-PROTO} {state:pre-balance0-PROTO} > {runDir}/state/pre-shares-PROTO"]
+      - ["bun", "scripts/runbook/qa-assert.ts", "ge", "{state:pre-shares-PROTO}", "{state:pre-preview-PROTO}"]
+      - ["bash", "-c", 'b=$(cast call "{m:protocol-asset-vault.vault}" "maxSlippageBps()(uint256)" | cut -d" " -f1) && echo $(( 100000000 * 10000 / ((10000 - b) * (10000 - b)) - 10000 + 1 )) > {runDir}/state/pre-share-bound-PROTO']
+      - ["bun", "scripts/runbook/qa-assert.ts", "within-bps", "{state:pre-shares-PROTO}", "{state:pre-preview-PROTO}", "{state:pre-share-bound-PROTO}"]
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: ["twin", "rehearsal"]
+    writes: ["pre-preview-PROTO", "pre-balance0-PROTO", "pre-balance1-PROTO", "pre-shares-PROTO", "pre-share-bound-PROTO"]
+    exercises: "vault-deposit"
+  - id: "P5.13-pre-deposit-rmrwa"
+    standing: ["4.3", "4.4"]
+    description: "Before the rebalance, 1 USDC into rmRWA; the shares it minted are at least previewDeposit and above it by no more than the maxSlippageBps haircut plus the same slippage in the depositor's favour, because a swap can beat the oracle price (issue 1990)"
+    host: "control"
+    phase: 5
+    cmds:
+      - ["bash", "-c", 'cast call "{m:rwa-basket-vault.vault}" "previewDeposit(uint256)(uint256)" 1000000 | cut -d" " -f1 > {runDir}/state/pre-preview-RWA']
+      - ["bash", "-c", 'cast call "{m:rwa-basket-vault.vault}" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1 > {runDir}/state/pre-balance0-RWA']
+      - ["bash", "scripts/runbook/cast-send.sh", "{m:vault.usdc}", "approve(address,uint256)", "{m:rwa-basket-vault.vault}", "1000000", "{cast}"]
+      - ["bash", "scripts/runbook/cast-send.sh", "{m:rwa-basket-vault.vault}", "deposit(uint256,address)", "1000000", "{sheet:ADMIN_ADDRESS}", "--gas-limit", "5000000", "{cast}"]
+      - ["bash", "-c", 'cast call "{m:rwa-basket-vault.vault}" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1 > {runDir}/state/pre-balance1-RWA']
+      - ["bash", "-c", "bun scripts/runbook/qa-assert.ts sub {state:pre-balance1-RWA} {state:pre-balance0-RWA} > {runDir}/state/pre-shares-RWA"]
+      - ["bun", "scripts/runbook/qa-assert.ts", "ge", "{state:pre-shares-RWA}", "{state:pre-preview-RWA}"]
+      - ["bash", "-c", 'b=$(cast call "{m:rwa-basket-vault.vault}" "maxSlippageBps()(uint256)" | cut -d" " -f1) && echo $(( 100000000 * 10000 / ((10000 - b) * (10000 - b)) - 10000 + 1 )) > {runDir}/state/pre-share-bound-RWA']
+      - ["bun", "scripts/runbook/qa-assert.ts", "within-bps", "{state:pre-shares-RWA}", "{state:pre-preview-RWA}", "{state:pre-share-bound-RWA}"]
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: ["twin", "rehearsal"]
+    writes: ["pre-preview-RWA", "pre-balance0-RWA", "pre-balance1-RWA", "pre-shares-RWA", "pre-share-bound-RWA"]
+    exercises: "vault-deposit"
+  - id: "P5.20-pre-redeem-rmusdc"
+    standing: ["4.4"]
+    description: "Before the rebalance, the deployer's whole rmUSDC balance redeems to USDC; its share balance is zero afterwards"
+    host: "control"
+    phase: 5
+    cmds:
+      - ["bash", "-c", 's=$(cast call "{m:vault.vault}" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1); if [ "$s" != 0 ]; then bash scripts/runbook/cast-send.sh "{m:vault.vault}" "redeem(uint256,address,address)" "$s" "{sheet:ADMIN_ADDRESS}" "{sheet:ADMIN_ADDRESS}" --gas-limit 3000000 {castFlagsInline} || exit 1; fi; test "$(cast call "{m:vault.vault}" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1)" = 0']
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: ["twin", "rehearsal"]
+    exercises: "redeem"
+  - id: "P5.21-pre-redeem-in-kind-rmproto"
+    standing: ["4.4"]
+    description: "Before the rebalance, the deployer's whole rmPROTO balance leaves by redeemInKind (no oracle, paid in the underlying assets); its share balance is zero afterwards"
+    host: "control"
+    phase: 5
+    cmds:
+      - ["bash", "-c", 's=$(cast call "{m:protocol-asset-vault.vault}" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1); if [ "$s" != 0 ]; then bash scripts/runbook/cast-send.sh "{m:protocol-asset-vault.vault}" "redeemInKind(uint256,address,address)" "$s" "{sheet:ADMIN_ADDRESS}" "{sheet:ADMIN_ADDRESS}" --gas-limit 5000000 {castFlagsInline} || exit 1; fi; test "$(cast call "{m:protocol-asset-vault.vault}" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1)" = 0']
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: ["twin", "rehearsal"]
+    exercises: "redeem"
+  - id: "P5.23-pre-redeem-rmrwa"
+    standing: ["4.4"]
+    description: "Before the rebalance, the deployer's whole rmRWA balance redeems to USDC; its share balance is zero afterwards"
+    host: "control"
+    phase: 5
+    cmds:
+      - ["bash", "-c", 's=$(cast call "{m:rwa-basket-vault.vault}" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1); if [ "$s" != 0 ]; then bash scripts/runbook/cast-send.sh "{m:rwa-basket-vault.vault}" "redeem(uint256,address,address)" "$s" "{sheet:ADMIN_ADDRESS}" "{sheet:ADMIN_ADDRESS}" --gas-limit 5000000 {castFlagsInline} || exit 1; fi; test "$(cast call "{m:rwa-basket-vault.vault}" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1)" = 0']
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: ["twin", "rehearsal"]
+    exercises: "redeem"
+  - id: "P5.30-pre-router-deposit"
+    standing: ["4.4"]
+    description: "Before the rebalance, 2 USDC straight into the router at 8,400,000 gas: the effective weights still equal the pre-rebalance vector P5.05 saved, and the RouterDeposit legs are exactly that vector's non-zero weights, each leg naming its vault and weight and minting shares; the deployer holds shares in every non-zero leg afterwards"
+    host: "control"
+    phase: 5
+    cmds:
+      - ["bash", "-c", 'test "$(cast call "{m:router.router}" "getEffectiveWeights()(address[],uint256[])")" = "$(cat {runDir}/state/pre-router-weights)"']
+      - ["bash", "scripts/runbook/cast-send.sh", "{m:vault.usdc}", "approve(address,uint256)", "{m:router.router}", "2000000", "{cast}"]
+      - ["bash", "-c", 'bash scripts/runbook/cast-send.sh "{m:router.router}" "deposit(uint256,uint256[])" 2000000 "[]" --gas-limit 8400000 {castFlagsInline} | tee {runDir}/state/pre-router-deposit.json; test ${PIPESTATUS[0]} = 0']
+      - ["bash", "-c", 'bun scripts/runbook/qa-assert.ts router-legs {runDir}/state/pre-router-deposit.json {runDir}/state/pre-router-weights "$(cast sig-event "RouterDeposit(address,address,uint256,uint256,uint256)")"']
+      - ["bash", "-c", 'w=$(cat {runDir}/state/pre-router-weights); vs=$(echo "$w" | sed -n 1p | grep -oE "0x[0-9a-fA-F]{40}"); bs=$(echo "$w" | sed -n 2p | grep -oE "[0-9]+"); i=1; for v in $vs; do b=$(echo "$bs" | sed -n "$i"p); i=$((i+1)); s=$(cast call "$v" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1); if [ "$b" != 0 ] && [ "$s" = 0 ]; then echo "no shares in $v (weight $b)" >&2; exit 1; fi; done']
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: ["twin", "rehearsal"]
+    writes: ["pre-router-deposit.json"]
+    exercises: "router-deposit"
+  - id: "P5.31-pre-sweep-positions"
+    standing: ["4.4"]
+    description: "Before the rebalance, the router deposit is redeemed in full: rmUSDC by redeem, rmPROTO by redeemInKind, rmRWA by redeem, so the deployer holds no shares anywhere when the receipt is recorded and applied"
+    host: "control"
+    phase: 5
+    cmds:
+      - ["bash", "-c", 'for pair in "{m:vault.vault}:redeem" "{m:protocol-asset-vault.vault}:redeemInKind" "{m:rwa-basket-vault.vault}:redeem"; do v=${pair%%:*}; fn=${pair##*:}; s=$(cast call "$v" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1); if [ "$s" != 0 ]; then bash scripts/runbook/cast-send.sh "$v" "$fn(uint256,address,address)" "$s" "{sheet:ADMIN_ADDRESS}" "{sheet:ADMIN_ADDRESS}" --gas-limit 5000000 {castFlagsInline} || exit 1; fi; test "$(cast call "$v" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1)" = 0 || exit 1; done']
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: ["twin", "rehearsal"]
+    exercises: "redeem"
+  - id: "P5.02-record-receipt"
+    standing: ["4.10"]
+    description: "The submitter Safe records the receipt directly on the receipt contract: threshold owners sign, the deployer pays; the digest and id are recomputed from the served bytes before any signer exists; the stored submitter reads back as the Safe. A receipt id is unique, so a wrong digest cannot be corrected"
+    host: "control"
+    phase: 5
+    cmds:
+      - ["bun", "publish-contracts/src/cli.ts", "record-receipt", "{common}", "{owners}", "{gate}", "--receipt-id", "{state:receipt-id}", "--payload-digest", "{state:receipt-digest}", "--payload", "{receiptFile}", "--payload-uri", "{receiptUri}", "--submitter", "{state:submitter-safe}"]
+    env:
+      PUBLISH_MANIFEST_DIR: "{manifestDir}"
+      YES: "{yes}"
+    expectExit: 0
+    receipts: []
+    irreversible: true
+    onlyFor: ["twin", "rehearsal"]
+    notBefore: {"afterStep": "P4.01-verify-post-govern", "hours": 0}
+  - id: "P5.03-apply-receipt"
+    standing: ["4.9", "4.10"]
+    description: "The governing Safe applies the recorded receipt as ONE timelock call, RouterGovernance.applyReceipt (schedule, the delay, execute, in one command); the row reads isReleased and the router weights back"
+    host: "control"
+    phase: 5
+    cmds:
+      - ["bun", "publish-contracts/src/cli.ts", "govern", "--row", "apply-receipt", "--receipt-id", "{state:receipt-id}", "--payload", "{receiptFile}", "{common}", "{owners}", "{gate}"]
+    env:
+      PUBLISH_MANIFEST_DIR: "{manifestDir}"
+      YES: "{yes}"
+    expectExit: 0
+    receipts: []
+    irreversible: true
+    onlyFor: ["twin", "rehearsal"]
+    notBefore: {"afterStep": "P5.02-record-receipt", "hours": 0}
+    maxMinutes: 60
+  - id: "P5.04-receipt-read-back"
+    standing: ["4.9"]
+    description: "The chain shows the applied vector: votedWeightsActive is true and the effective weights equal the payload's buckets (agent_tokens dropped, registry order), and the run manifest's receipt_applications are backed by their timelock batches on chain"
+    host: "control"
+    phase: 5
+    cmds:
+      - ["bash", "-c", 'test "$(cast call "{m:router.router}" "votedWeightsActive()(bool)")" = true']
+      - ["bash", "-c", 'want=$(jq -r "[.weights[] | select(.bucket != \"agent_tokens\") | .weight_bps] | map(tostring) | join(\",\")" {receiptFile}) && got=$(cast call "{m:router.router}" "getEffectiveWeights()(address[],uint256[])" | tail -n 1 | tr -d "[] ") && test "$got" = "$want"']
+      - ["bun", "publish-contracts/src/evidence-check.ts", "--receipt-applications", "{evidenceDir}/publish-run.json", "--deployment-kind", "{deploymentKind}", "--consensus-receipt", "{m:receipt.consensus_receipt}", "--governance", "{m:governance.governance}", "--timelock", "{m:timelock.timelock}", "--delay-floor", "{sheet:TIMELOCK_MIN_DELAY}", "--rpc", "{rpcUrl}"]
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: ["twin", "rehearsal"]
+  - id: "P6.10-deposit-rmusdc"
+    standing: ["4.3", "4.4"]
+    description: "1 USDC into rmUSDC at the 2,500,000 gas limit; the shares equal previewDeposit within 0.5 percent"
+    host: "control"
+    phase: 6
+    cmds:
+      - ["bash", "-c", 'cast call "{m:vault.vault}" "previewDeposit(uint256)(uint256)" 1000000 | cut -d" " -f1 > {runDir}/state/preview-USDC']
+      - ["bash", "scripts/runbook/cast-send.sh", "{m:vault.usdc}", "approve(address,uint256)", "{m:vault.vault}", "1000000", "{cast}"]
+      - ["bash", "scripts/runbook/cast-send.sh", "{m:vault.vault}", "deposit(uint256,address)", "1000000", "{sheet:ADMIN_ADDRESS}", "--gas-limit", "2500000", "{cast}"]
+      - ["bash", "-c", 'cast call "{m:vault.vault}" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1 > {runDir}/state/shares-USDC']
+      - ["bun", "scripts/runbook/qa-assert.ts", "within-bps", "{state:shares-USDC}", "{state:preview-USDC}", "50"]
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    writes: ["preview-USDC", "shares-USDC"]
+    exercises: "vault-deposit"
+  - id: "P6.11-deposit-rmproto"
+    standing: ["4.3", "4.4"]
+    description: "1 USDC into rmPROTO; the shares are at least previewDeposit (a basket's preview is the floor after maxSlippageBps) and above it by no more than that haircut plus the same slippage in the depositor's favour, because a swap can beat the oracle price (issue 1990)"
+    host: "control"
+    phase: 6
+    cmds:
+      - ["bash", "-c", 'cast call "{m:protocol-asset-vault.vault}" "previewDeposit(uint256)(uint256)" 1000000 | cut -d" " -f1 > {runDir}/state/preview-PROTO']
+      - ["bash", "scripts/runbook/cast-send.sh", "{m:vault.usdc}", "approve(address,uint256)", "{m:protocol-asset-vault.vault}", "1000000", "{cast}"]
+      - ["bash", "scripts/runbook/cast-send.sh", "{m:protocol-asset-vault.vault}", "deposit(uint256,address)", "1000000", "{sheet:ADMIN_ADDRESS}", "--gas-limit", "5000000", "{cast}"]
+      - ["bash", "-c", 'cast call "{m:protocol-asset-vault.vault}" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1 > {runDir}/state/shares-PROTO']
+      - ["bun", "scripts/runbook/qa-assert.ts", "ge", "{state:shares-PROTO}", "{state:preview-PROTO}"]
+      - ["bash", "-c", 'b=$(cast call "{m:protocol-asset-vault.vault}" "maxSlippageBps()(uint256)" | cut -d" " -f1) && echo $(( 100000000 * 10000 / ((10000 - b) * (10000 - b)) - 10000 + 1 )) > {runDir}/state/share-bound-PROTO']
+      - ["bun", "scripts/runbook/qa-assert.ts", "within-bps", "{state:shares-PROTO}", "{state:preview-PROTO}", "{state:share-bound-PROTO}"]
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    writes: ["preview-PROTO", "shares-PROTO", "share-bound-PROTO"]
+    exercises: "vault-deposit"
+  - id: "P6.13-deposit-rmrwa"
+    standing: ["4.3", "4.4"]
+    description: "1 USDC into rmRWA; the shares are at least previewDeposit (a basket's preview is the floor after maxSlippageBps) and above it by no more than that haircut plus the same slippage in the depositor's favour, because a swap can beat the oracle price (issue 1990)"
+    host: "control"
+    phase: 6
+    cmds:
+      - ["bash", "-c", 'cast call "{m:rwa-basket-vault.vault}" "previewDeposit(uint256)(uint256)" 1000000 | cut -d" " -f1 > {runDir}/state/preview-RWA']
+      - ["bash", "scripts/runbook/cast-send.sh", "{m:vault.usdc}", "approve(address,uint256)", "{m:rwa-basket-vault.vault}", "1000000", "{cast}"]
+      - ["bash", "scripts/runbook/cast-send.sh", "{m:rwa-basket-vault.vault}", "deposit(uint256,address)", "1000000", "{sheet:ADMIN_ADDRESS}", "--gas-limit", "5000000", "{cast}"]
+      - ["bash", "-c", 'cast call "{m:rwa-basket-vault.vault}" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1 > {runDir}/state/shares-RWA']
+      - ["bun", "scripts/runbook/qa-assert.ts", "ge", "{state:shares-RWA}", "{state:preview-RWA}"]
+      - ["bash", "-c", 'b=$(cast call "{m:rwa-basket-vault.vault}" "maxSlippageBps()(uint256)" | cut -d" " -f1) && echo $(( 100000000 * 10000 / ((10000 - b) * (10000 - b)) - 10000 + 1 )) > {runDir}/state/share-bound-RWA']
+      - ["bun", "scripts/runbook/qa-assert.ts", "within-bps", "{state:shares-RWA}", "{state:preview-RWA}", "{state:share-bound-RWA}"]
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    writes: ["preview-RWA", "shares-RWA", "share-bound-RWA"]
+    exercises: "vault-deposit"
+  - id: "P6.20-redeem-rmusdc"
+    standing: ["4.4"]
+    description: "Full redeem of rmUSDC to USDC; the deployer's share balance is zero afterwards"
+    host: "control"
+    phase: 6
+    cmds:
+      - ["bash", "scripts/runbook/cast-send.sh", "{m:vault.vault}", "redeem(uint256,address,address)", "{state:shares-USDC}", "{sheet:ADMIN_ADDRESS}", "{sheet:ADMIN_ADDRESS}", "--gas-limit", "3000000", "{cast}"]
+      - ["bash", "-c", 'test "$(cast call "{m:vault.vault}" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1)" = 0']
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    exercises: "redeem"
+  - id: "P6.21-redeem-in-kind-rmproto"
+    standing: ["4.4"]
+    description: "Full redeemInKind of rmPROTO, which reads no oracle and always pays in the underlying assets"
+    host: "control"
+    phase: 6
+    cmds:
+      - ["bash", "scripts/runbook/cast-send.sh", "{m:protocol-asset-vault.vault}", "redeemInKind(uint256,address,address)", "{state:shares-PROTO}", "{sheet:ADMIN_ADDRESS}", "{sheet:ADMIN_ADDRESS}", "--gas-limit", "5000000", "{cast}"]
+      - ["bash", "-c", 'test "$(cast call "{m:protocol-asset-vault.vault}" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1)" = 0']
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    exercises: "redeem"
+  - id: "P6.23-redeem-rmrwa"
+    standing: ["4.4"]
+    description: "Full redeem of rmRWA to USDC"
+    host: "control"
+    phase: 6
+    cmds:
+      - ["bash", "scripts/runbook/cast-send.sh", "{m:rwa-basket-vault.vault}", "redeem(uint256,address,address)", "{state:shares-RWA}", "{sheet:ADMIN_ADDRESS}", "{sheet:ADMIN_ADDRESS}", "--gas-limit", "5000000", "{cast}"]
+      - ["bash", "-c", 'test "$(cast call "{m:rwa-basket-vault.vault}" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1)" = 0']
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    exercises: "redeem"
+  - id: "P6.24-redeem-retired-vault"
+    standing: ["4.4", "4.14"]
+    description: "Every vault the run retired (the run manifest publish-run.json, vault_retirements, ADR-0017; the step fails when the manifest is missing) is withdraw-only: retired() is true, maxDeposit is 0, and the admin's shares in it, if any, redeem to USDC. A run that retired no vault passes with nothing to check"
+    host: "control"
+    phase: 6
+    cmds:
+      - ["bash", "-c", 'test -f "{evidenceDir}/publish-run.json" && for v in $(jq -r ".vault_retirements // [] | .[].vault" "{evidenceDir}/publish-run.json"); do test "$(cast call "$v" "retired()(bool)")" = true && test "$(cast call "$v" "maxDeposit(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1)" = 0 || exit 1; b=$(cast call "$v" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1); if [ "$b" != 0 ]; then bash scripts/runbook/cast-send.sh "$v" "redeem(uint256,address,address)" "$b" "{sheet:ADMIN_ADDRESS}" "{sheet:ADMIN_ADDRESS}" --gas-limit 5000000 "$@" || exit 1; test "$(cast call "$v" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1)" = 0 || exit 1; fi; done', "_", "{cast}"]
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+  - id: "P6.30-router-deposit"
+    standing: ["4.4"]
+    description: "2 USDC straight into the router at 8,400,000 gas (the floor is 400,000 plus 2,550,000 per leg): one RouterDeposit event per leg with a non-zero effective weight and none for a zero-weight leg, and the deployer holds shares in every non-zero leg afterwards"
+    host: "control"
+    phase: 6
+    cmds:
+      - ["bash", "-c", 'cast call "{m:router.router}" "getEffectiveWeights()(address[],uint256[])" | tail -n 1 | grep -oE "[0-9]+" | grep -vxc 0 > {runDir}/state/router-legs || true']
+      - ["bash", "scripts/runbook/cast-send.sh", "{m:vault.usdc}", "approve(address,uint256)", "{m:router.router}", "2000000", "{cast}"]
+      - ["bash", "-c", 'bash scripts/runbook/cast-send.sh "{m:router.router}" "deposit(uint256,uint256[])" 2000000 "[]" --gas-limit 8400000 {castFlagsInline} | tee {runDir}/state/router-deposit.json; test ${PIPESTATUS[0]} = 0']
+      - ["bash", "-c", 'jq -e --arg t "$(cast sig-event "RouterDeposit(address,address,uint256,uint256,uint256)")" --argjson n "$(cat {runDir}/state/router-legs)" ''.status == "0x1" and ([.logs[] | select(.topics[0] == $t)] | length) == $n'' {runDir}/state/router-deposit.json']
+      - ["bash", "-c", 'w=$(cast call "{m:router.router}" "getEffectiveWeights()(address[],uint256[])"); vs=$(echo "$w" | sed -n 1p | grep -oE "0x[0-9a-fA-F]{40}"); bs=$(echo "$w" | sed -n 2p | grep -oE "[0-9]+"); i=1; for v in $vs; do b=$(echo "$bs" | sed -n "$i"p); i=$((i+1)); s=$(cast call "$v" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1); if [ "$b" != 0 ] && [ "$s" = 0 ]; then echo "no shares in $v (weight $b)" >&2; exit 1; fi; done']
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    writes: ["router-legs", "router-deposit.json"]
+    exercises: "router-deposit"
+  - id: "P6.32-router-split-changed"
+    standing: ["4.4", "4.9"]
+    description: "The rebalance changed the router split: the post-rebalance router deposit's RouterDeposit legs are exactly the non-zero effective weights now (the applied receipt's vector, P5.04), each minting shares, and they differ in vault or weight from the legs of the pre-rebalance router deposit (P5.30, the vector in effect before it)"
+    host: "control"
+    phase: 6
+    cmds:
+      - ["bash", "-c", 'cast call "{m:router.router}" "getEffectiveWeights()(address[],uint256[])" > {runDir}/state/post-router-weights']
+      - ["bash", "-c", 'bun scripts/runbook/qa-assert.ts router-legs {runDir}/state/router-deposit.json {runDir}/state/post-router-weights "$(cast sig-event "RouterDeposit(address,address,uint256,uint256,uint256)")"']
+      - ["bash", "-c", 'bun scripts/runbook/qa-assert.ts legs-differ {runDir}/state/pre-router-deposit.json {runDir}/state/router-deposit.json "$(cast sig-event "RouterDeposit(address,address,uint256,uint256,uint256)")"']
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: ["twin", "rehearsal"]
+    writes: ["post-router-weights"]
+  - id: "P6.31-sweep-positions"
+    standing: ["4.4"]
+    description: "The router deposit is redeemed in full: rmUSDC by redeem, rmPROTO by redeemInKind, rmRWA by redeem, so the deployer holds no shares anywhere (every later verify requires it)"
+    host: "control"
+    phase: 6
+    cmds:
+      - ["bash", "-c", 'for pair in "{m:vault.vault}:redeem" "{m:protocol-asset-vault.vault}:redeemInKind" "{m:rwa-basket-vault.vault}:redeem"; do v=${pair%%:*}; fn=${pair##*:}; s=$(cast call "$v" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1); if [ "$s" != 0 ]; then bash scripts/runbook/cast-send.sh "$v" "$fn(uint256,address,address)" "$s" "{sheet:ADMIN_ADDRESS}" "{sheet:ADMIN_ADDRESS}" --gas-limit 5000000 {castFlagsInline} || exit 1; fi; test "$(cast call "$v" "balanceOf(address)(uint256)" "{sheet:ADMIN_ADDRESS}" | cut -d" " -f1)" = 0 || exit 1; done']
+    env:
+      ETH_RPC_URL: "{rpcUrl}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    exercises: "redeem"
+
+  # ── Phase 9, failure drills: the pause path and the recovery path run on real contracts. ──
+  - id: "P9.01-pause-all"
+    standing: ["4.5", "4.6"]
+    description: "pause-all pauses deposits on all three vaults with the emergency key, reads each back and writes the rollout report; withdrawals stay open"
+    host: "control"
+    phase: 9
+    cmds:
+      - ["bun", "publish-contracts/src/cli.ts", "pause-all", "{common}", "{emergency}"]
+    env:
+      PUBLISH_MANIFEST_DIR: "{manifestDir}"
+      YES: "{yes}"
+    expectExit: 0
+    receipts:
+      - {"dir": "{evidenceDir}", "pattern": "rollout-report-{chainId}.json", "required": true}
+    irreversible: false
+    onlyFor: ["twin", "rehearsal"]
+  - id: "P9.03-resume-schedule"
+    standing: ["4.5"]
+    description: "Each paused vault comes back through a new numbered unpause round of the Safe; the four are scheduled together"
+    host: "control"
+    phase: 9
+    cmds:
+      - ["bun", "publish-contracts/src/cli.ts", "govern", "--row", "unpause-USDC", "{common}", "{owners}", "{gate}", "{wait}"]
+      - ["bun", "publish-contracts/src/cli.ts", "govern", "--row", "unpause-PROTO", "{common}", "{owners}", "{gate}", "{wait}"]
+      - ["bun", "publish-contracts/src/cli.ts", "govern", "--row", "unpause-RWA", "{common}", "{owners}", "{gate}", "{wait}"]
+      - ["bun", "publish-contracts/src/cli.ts", "govern", "--row", "unpause-HARD", "{common}", "{owners}", "{gate}", "{wait}"]
+    env:
+      PUBLISH_MANIFEST_DIR: "{manifestDir}"
+      YES: "{yes}"
+    expectExit: [0, 15]
+    receipts: []
+    irreversible: false
+    onlyFor: ["twin", "rehearsal"]
+  - id: "P9.04-resume-execute"
+    standing: ["4.5"]
+    description: "After the delay the same four commands execute the unpauses"
+    host: "control"
+    phase: 9
+    cmds:
+      - ["bun", "publish-contracts/src/cli.ts", "govern", "--row", "unpause-USDC", "{common}", "{owners}", "{gate}", "{wait}"]
+      - ["bun", "publish-contracts/src/cli.ts", "govern", "--row", "unpause-PROTO", "{common}", "{owners}", "{gate}", "{wait}"]
+      - ["bun", "publish-contracts/src/cli.ts", "govern", "--row", "unpause-RWA", "{common}", "{owners}", "{gate}", "{wait}"]
+      - ["bun", "publish-contracts/src/cli.ts", "govern", "--row", "unpause-HARD", "{common}", "{owners}", "{gate}", "{wait}"]
+    env:
+      PUBLISH_MANIFEST_DIR: "{manifestDir}"
+      YES: "{yes}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: ["twin", "rehearsal"]
+    notBefore: {"afterStep": "P9.03-resume-schedule", "hours": "timelockDelay"}
+  - id: "P9.05-verify-after-resume"
+    standing: ["4.5"]
+    description: "Verify passes again with all three vaults open"
+    host: "control"
+    phase: 9
+    cmds:
+      - ["bun", "publish-contracts/src/cli.ts", "verify", "{common}", "{gate}"]
+    env:
+      PUBLISH_MANIFEST_DIR: "{manifestDir}"
+      YES: "{yes}"
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: ["twin", "rehearsal"]
+
+  # ── Phase 10, evidence and teardown. ──
+  - id: "P10.01-evidence-check"
+    standing: ["4.7"]
+    description: "The evidence file is checked against the frozen counts and the chain: nonce, every receipt status, the unpause operations and their delay, the registry, the secret scan"
+    host: "control"
+    phase: 10
+    cmds:
+      - ["bun", "publish-contracts/src/evidence-check.ts", "--evidence", "{evidenceDir}/evidence.json", "--frozen", "{countsDir}/{gateSha}.json", "--deploy-sha", "{gateSha}", "--deployment-kind", "{deploymentKind}", "--rpc", "{rpcUrl}"]
+    expectExit: 0
+    receipts:
+      - {"dir": "{evidenceDir}", "pattern": "evidence.json", "required": true}
+    irreversible: false
+    onlyFor: ["rehearsal", "production"]
+  - id: "P10.02-secret-scan"
+    standing: ["4.7"]
+    description: "No key, passphrase or keystore path is in the run's evidence folder"
+    host: "control"
+    phase: 10
+    cmds:
+      - ["bun", "publish-contracts/src/ci/scan-rehearsal-secrets.ts", "--evidence", "{evidenceDir}"]
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    flow: ["new", "upgrade"]
+  - id: "P10.51-write-rollout-report"
+    standing: ["4.7"]
+    description: "The rollout report is written from the run: sha, network, sheet hash, tag, every step's journal, every evidence file's sha256; a failed step, a journaled step with no result and a vault still paused at report time are issues, a pause report from a drill is listed only"
+    host: "control"
+    phase: 10
+    cmds:
+      - ["bun", "scripts/runbook/run-record.ts", "report", "--run-dir", "{runDir}", "--evidence-dir", "{evidenceDir}", "--manifest-dir", "{manifestDir}", "--rpc", "{rpcUrl}", "--sha", "{coreSha}", "--target", "{target}", "--chain-id", "{chainId}", "--sheet", "{sheet}", "--tag", "{releaseTag}", "--release", "{release}", "--step", "P10.51-write-rollout-report"]
+    expectExit: 0
+    receipts:
+      - {"dir": "{runDir}", "pattern": "rollout-report.md", "required": true}
+    irreversible: false
+    flow: ["new", "upgrade"]
+  - id: "P10.52-record-signoff"
+    standing: ["4.4"]
+    description: "The sign-off is written by the run, and only when the report lists no issue and matches the publish go"
+    host: "control"
+    phase: 10
+    cmds:
+      - ["bun", "scripts/runbook/run-record.ts", "signoff", "--run-dir", "{runDir}", "--evidence-dir", "{evidenceDir}", "--manifest-dir", "{manifestDir}", "--rpc", "{rpcUrl}", "--sha", "{coreSha}", "--target", "{target}", "--chain-id", "{chainId}", "--sheet", "{sheet}", "--tag", "{releaseTag}", "--release", "{release}", "--step", "P10.52-record-signoff"]
+    expectExit: 0
+    receipts:
+      - {"dir": "{runDir}/go", "pattern": "signoff.json", "required": true}
+    irreversible: false
+    flow: ["new", "upgrade"]
+  - id: "P10.07-twin-teardown"
+    standing: ["9"]
+    description: "The tunnel closes, the Twin fork stops on the stage host, and the throwaway keystores and the passphrase file are destroyed"
+    host: "control"
+    phase: 10
+    cmds:
+      - ["bash", "-c", "ssh -o BatchMode=yes -S {runDir}/tunnel-8545.sock -O exit {stageHost} 2>/dev/null; true"]
+      - ["ssh", "-o", "BatchMode=yes", "{stageHost}", "export PATH=$HOME/.foundry/bin:$PATH; cd {stageCore} && bun scripts/devnet/twin-fork.ts stop --port 8545 --state-dir $HOME/{stageDir}/twin"]
+      - ["shred", "-u", "{runDir}/passphrase"]
+      - ["rm", "-rf", "{runDir}/keys"]
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    onlyFor: "twin"
+  - id: "P10.60-ros-secret-scan"
+    standing: ["4.7"]
+    description: "No key, passphrase or keystore path is in the run's evidence folder"
+    host: "control"
+    phase: 10
+    cmds:
+      - ["bun", "publish-contracts/src/ci/scan-rehearsal-secrets.ts", "--evidence", "{evidenceDir}"]
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    flow: "fund-roster"
+    onlyFor: ["twin", "rehearsal"]
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P10.61-ros-rollout-report"
+    standing: ["4.7"]
+    description: "The rollout report is written from the run: sha, network, sheet hash, tag, every step's journal, every evidence file's sha256; a failed step, an applicable step with no result and a deployer transaction no step journaled are issues"
+    host: "control"
+    phase: 10
+    cmds:
+      - ["bun", "scripts/runbook/run-record.ts", "report", "--run-dir", "{runDir}", "--evidence-dir", "{evidenceDir}", "--manifest-dir", "{manifestDir}", "--rpc", "{rpcUrl}", "--sha", "{coreSha}", "--target", "{target}", "--chain-id", "{chainId}", "--sheet", "{sheet}", "--tag", "{releaseTag}", "--release", "{release}", "--step", "P10.61-ros-rollout-report"]
+    expectExit: 0
+    receipts:
+      - {"dir": "{runDir}", "pattern": "rollout-report.md", "required": true}
+    irreversible: false
+    flow: "fund-roster"
+    onlyFor: ["twin", "rehearsal"]
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P10.62-ros-go-sheet"
+    standing: ["4.10"]
+    description: "The sheet the go was recorded with, for the sign-off's basis: no step edits the run sheet after P0.67, so {runDir}/sheet-at-go.env is a copy of it. Its sha256 must equal the go record's sheetSha256"
+    host: "control"
+    phase: 10
+    cmds:
+      - ["bash", "-c", "g={runDir}/sheet-at-go.env; test -f \"$g\" || cp {sheet} \"$g\"; want=$(jq -r .sheetSha256 {runDir}/go/publish.json); got=$(sha256sum \"$g\" | cut -d\" \" -f1); echo \"go sheet $got, go record $want\"; test \"$got\" = \"$want\""]
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    flow: "fund-roster"
+    onlyFor: ["twin", "rehearsal"]
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P10.63-ros-signoff"
+    standing: ["4.4"]
+    description: "The sign-off is written by the run, and only when the report lists no issue and matches the go"
+    host: "control"
+    phase: 10
+    cmds:
+      - ["bun", "scripts/runbook/run-record.ts", "signoff", "--run-dir", "{runDir}", "--evidence-dir", "{evidenceDir}", "--manifest-dir", "{manifestDir}", "--rpc", "{rpcUrl}", "--sha", "{gateSha}", "--target", "{target}", "--chain-id", "{chainId}", "--sheet", "{runDir}/sheet-at-go.env", "--tag", "{releaseTag}", "--release", "{release}", "--step", "P10.63-ros-signoff"]
+    expectExit: 0
+    receipts:
+      - {"dir": "{runDir}/go", "pattern": "signoff.json", "required": true}
+    irreversible: false
+    flow: "fund-roster"
+    onlyFor: ["twin", "rehearsal"]
+    added: "v0.10.1-onevault-safe-roster"
+  - id: "P10.64-ros-twin-teardown"
+    standing: ["9"]
+    description: "On the Twin only, after the sign-off: the tunnel closes and the Twin fork stops on the stage host {stageHost} (README Hosts), as the template's P10.07"
+    host: "control"
+    phase: 10
+    cmds:
+      - ["bash", "-c", "ssh -o BatchMode=yes -S {runDir}/tunnel-8545.sock -O exit {stageHost} 2>/dev/null; true"]
+      - ["ssh", "-o", "BatchMode=yes", "{stageHost}", "export PATH=$HOME/.foundry/bin:$PATH; cd {stageCore} && bun scripts/devnet/twin-fork.ts stop --port 8545 --state-dir $HOME/{stageDir}/twin"]
+    expectExit: 0
+    receipts: []
+    irreversible: false
+    flow: "fund-roster"
+    onlyFor: ["twin"]
+    added: "v0.10.1-onevault-safe-roster"

@@ -69,18 +69,22 @@ export const SCALARS = new Set([
   // The fund-upgrade flow (releases/v0.8.0-onevault-upgrade.yaml, v0.9.0-onevault-upgrade.yaml): the LIVE Deploy 4 record the run copies and never edits, its manifests, its run manifest's evidence directory and
   // its run sheet. {manifestDir} and {evidenceDir} are the run's own copies (on 8453 also {v050ManifestDir} and {v050EvidenceDir}, run.ts configProblems).
   "liveManifestDir", "liveEvidenceDir", "liveSheet",
+  // The fund-roster flow (a Safe roster rehearsal on the live Deploy 4 Safe): the signer specs of the two throwaway owners the run adds and rotates, D and E. On the Twin
+  // keystore:PATH:PASSFILE; on 8453 keystore:PATH (the passphrase typed: no passphrase file signs for a Safe owner on 8453, security-model).
+  "newOwnerSignerD", "newOwnerSignerE",
 ]);
 /**
  * The flows a step belongs to (README "Flows"): a new deployment, or a governed upgrade of the live deployment, both of the vaults system; or `fund`, the fund system's
  * own deploy and QA (Deploy 4, the one-vault prototype, publish-contracts --system fund). A step with no `flow` is of the new flow.
  */
-export const FLOW_NAMES = ["new", "upgrade", "fund", "fund-upgrade"] as const;
+export const FLOW_NAMES = ["new", "upgrade", "fund", "fund-upgrade", "fund-roster"] as const;
 export type FlowName = (typeof FLOW_NAMES)[number];
 /**
  * The fund system's flows: `fund` deploys a new fund system (Deploy 4, v0.8.0-onevault), `fund-upgrade` upgrades the LIVE one in place (the Deploy 4 in-place upgrade to
- * v0.8.0-onevault). Both read the fund sheet and the fund system's manifests, and every rule of the fund flow (keeper gas, Safe-only executes, the hold wait) holds for both.
+ * v0.8.0-onevault), `fund-roster` changes the LIVE Safe's owners and threshold and puts them back (a key rotation, an expansion, a reduction: rosterFlowProblems).
+ * All read the fund sheet and the fund system's manifests, and every rule of the fund flow (keeper gas, Safe-only executes, the hold wait) holds for all.
  */
-export const FUND_FLOWS: readonly string[] = ["fund", "fund-upgrade"];
+export const FUND_FLOWS: readonly string[] = ["fund", "fund-upgrade", "fund-roster"];
 export const isFundFlow = (f: string): boolean => FUND_FLOWS.includes(f);
 /** A step of a fund flow (fund or fund-upgrade). */
 export const inFundFlow = (s: Pick<RunbookStep, "flow">): boolean => flowsOf(s).some(isFundFlow);
@@ -368,7 +372,7 @@ export function loadModel(root: string = ROOT): CliModel {
   }
   const safeActions = new Set<string>();
   const actionsBlock = /\/\/ Actions:\s*([\s\S]*?)\nimport /m.exec(safe)?.[1] ?? "";
-  for (const m of actionsBlock.matchAll(/\b(scheduleBatch|executeBatch|schedule|execute|cancel|updateDelay)\b/g)) safeActions.add(m[1]!);
+  for (const m of actionsBlock.matchAll(/\b(scheduleBatch|executeBatch|schedule|execute|cancel|updateDelay|addOwner|removeOwner|swapOwner|changeThreshold)\b/g)) safeActions.add(m[1]!);
   return { publish, coreStack, tools, rmpc, sections, sheetNames, manifestFiles: new Set(MANIFEST_FILES), fundSheetNames, fundManifestFiles: new Set(FUND_MANIFEST_FILES), safeActions };
 }
 
@@ -1128,12 +1132,46 @@ export function validateAll(root: string = ROOT, model: CliModel = loadModel(roo
       problems.push(...fundProxyArgProblems(r.steps, `releases/${f}`, fundProxyNames(root)));
       problems.push(...recordStepProblems(r.steps), ...localForkProblems(r.steps), ...stateSelfReadProblems(r.steps));
       problems.push(...rebalanceRoundProblems(r.steps, `releases/${f}`));
-      problems.push(...keeperGasProblems(r), ...fundExecuteProblems(r));
+      problems.push(...keeperGasProblems(r), ...fundExecuteProblems(r), ...rosterFlowProblems(r));
       problems.push(...holdWaitProblems(r, existsSync(join(root, FUND_SHEET)) ? parseSheetText(readFileSync(join(root, FUND_SHEET), "utf8")) : undefined));
     } catch (e) { problems.push(...(e as Error).message.split("\n")); }
   }
   if (releases.size === 0) problems.push(`${QA_DIR}/releases/ holds no release runbook`);
   return { template, releases, problems: [...new Set(problems)] };
+}
+
+/**
+ * PURE. The Safe roster changes of a release (safe/cli.ts propose --action addOwner|removeOwner|swapOwner|changeThreshold): each step that proposes one also carries
+ * --deployment-kind {deploymentKind} on its propose, sign and execute (the Safe CLI refuses a roster change on 8453 without the rehearsal kind), executes the bundle it
+ * proposed, and reads the roster back with `roster --expect-owners --expect-threshold` after the execute. A release that changes the roster ends on the sheet's roster:
+ * its last roster read expects {sheet:SAFE_OWNERS} and {sheet:SAFE_THRESHOLD}, so a rehearsal never leaves the Safe on the throwaway owners it added.
+ */
+export function rosterFlowProblems(r: Pick<ReleaseRunbook, "release" | "steps">): string[] {
+  const out: string[] = [];
+  const SAFE = "publish-contracts/src/safe/cli.ts";
+  const isRoster = (a: string[]) => a[1] === SAFE && a[2] === "propose" && a.some((w, i) => w === "--action" && ["addOwner", "removeOwner", "swapOwner", "changeThreshold"].includes(a[i + 1] ?? ""));
+  const flag = (a: string[], f: string) => { const i = a.indexOf(f); return i < 0 ? undefined : a[i + 1]; };
+  let lastRead: string[] | undefined;
+  let changes = 0;
+  for (const s of r.steps) {
+    const at = `releases/${r.release}.yaml: ${s.id}`;
+    for (const c of s.cmds) if (c[1] === SAFE && c[2] === "roster" && c.includes("--expect-owners")) lastRead = c;
+    const proposals = s.cmds.filter(isRoster);
+    if (proposals.length === 0) continue;
+    changes += proposals.length;
+    for (const p of proposals) {
+      const bundle = flag(p, "--out");
+      const uses = s.cmds.filter((c) => c[1] === SAFE && (c[2] === "sign" || c[2] === "execute") && flag(c, "--bundle") === bundle);
+      if (!uses.some((c) => c[2] === "execute")) out.push(`${at}: proposes a Safe roster change (${bundle}) and never executes it in the same step`);
+      for (const c of [p, ...uses]) if (flag(c, "--deployment-kind") !== "{deploymentKind}") out.push(`${at}: safe/cli.ts ${c[2]} of a roster change needs --deployment-kind {deploymentKind} (8453 refuses a roster change outside a rehearsal)`);
+      const ex = s.cmds.findIndex((c) => c[1] === SAFE && c[2] === "execute" && flag(c, "--bundle") === bundle);
+      if (ex >= 0 && !s.cmds.slice(ex + 1).some((c) => c[1] === SAFE && c[2] === "roster" && c.includes("--expect-owners") && c.includes("--expect-threshold"))) out.push(`${at}: a roster change is not read back (safe/cli.ts roster --expect-owners --expect-threshold) after its execute`);
+    }
+  }
+  if (changes > 0 && !(lastRead && flag(lastRead, "--expect-owners") === "{sheet:SAFE_OWNERS}" && flag(lastRead, "--expect-threshold") === "{sheet:SAFE_THRESHOLD}")) {
+    out.push(`releases/${r.release}.yaml: the release changes the Safe roster, so its last roster read must expect the sheet's roster (--expect-owners {sheet:SAFE_OWNERS} --expect-threshold {sheet:SAFE_THRESHOLD}): a rehearsal puts the Safe back`);
+  }
+  return out;
 }
 
 /** PURE. Why a release is not runnable on this target: a production run refuses while an owner decision is open. */
