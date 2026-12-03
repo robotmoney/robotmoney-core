@@ -44,11 +44,16 @@ describe("the real runner on tiny files", () => {
 });
 
 describe("the suites", () => {
-  test("the eleven core suites exist and name only test files that exist", async () => {
-    expect(Object.keys(SUITES).sort()).toEqual(["chain-id", "counts", "evidence", "fund", "gates", "parity", "retire", "safe", "sheet", "stages", "systems", "verify"]);
+  test("the core suites exist and name only test files that exist", async () => {
+    expect(Object.keys(SUITES).sort()).toEqual(["chain-id", "counts", "evidence", "fund", "gates", "parity", "retire", "safe", "safe-e2e", "sheet", "stages", "systems", "verify"]);
     const { existsSync } = await import("node:fs");
     const root = join(import.meta.dir, "..");
     for (const files of Object.values(SUITES)) for (const f of files) expect(existsSync(join(root, f))).toBe(true);
+  });
+  // the real-Safe suite of the safe-e2e-twin job: both files need a Twin chain, so without one each passes zero tests and the suite fails, never skips green
+  test("the safe-e2e suite names both real-Safe files, and the safe suite names the roster unit tests", () => {
+    expect(SUITES["safe-e2e"]).toEqual(["src/safe/e2e.test.ts", "src/safe/roster.e2e.test.ts"]);
+    expect(SUITES.safe).toContain("src/safe/roster.test.ts");
   });
   // issue 1892: the systems suite is a required runtime guard. A removed file, a zero count or a skipped-only file fails it, and each named case must have run.
   test("the systems suite names the gateway runner, both verifiers' system cases, the historical reading and the gateway evidence, and a floor of tests each", async () => {
