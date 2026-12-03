@@ -109,6 +109,8 @@ describe("keys on the hidden-prompt path keep the passphrase in memory only (cor
     const r = await runHidden(["--dir", dir, "--chain-id", "8453"], HPW);
     expect(r.code).toBe(0);
     expect(r.asked.length).toBe(1);
+    // the Deploy 4 signing driver answers this prompt (pty-driver PASS_RE); the prompt helper adds ": "
+    expect(`${r.asked[0]}: `).toMatch(/(Passphrase for [^\n]*|Keystore passphrase|Enter keystore password|Enter password)\s*:?\s*$/i);
     expect(readdirSync(d)).toEqual(["keys"]); // no keys.pw beside the folder
     const files = walk(d);
     expect(files.map((f) => f.path.slice(d.length + 1)).sort()).toEqual(["keys/DEPLOYER", "keys/EMERGENCY", "keys/PAUSER", "keys/SAFE_OWNER_A", "keys/SAFE_OWNER_B", "keys/SAFE_OWNER_C"]);
