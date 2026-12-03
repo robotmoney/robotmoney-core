@@ -104,3 +104,61 @@ jobs:
       - name: Require the retire-vault cases (govern row, evidence, verifier after the retirement, the 1e15 pool floor)
         working-directory: publish-contracts
         run: bun src/ci/require-tests.ts --suite retire --min 4
+      # Safe roster changes: the roster module and the Safe CLI's roster actions, each file with a positive count (the real-Safe run is safe-e2e-twin below).
+      - name: Require the Safe tool cases (unit, repo guard, roster changes)
+        working-directory: publish-contracts
+        run: bun src/ci/require-tests.ts --suite safe --min 3
+
+  # ONE pin for the Twin job of this workflow: upstream head minus 2, or the nightly's pin (suite 29).
+  pin:
+    name: twin-pin
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      CI_CLASS: system-correctness
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
+    outputs:
+      block: ${{ steps.pin.outputs.block }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: pin
+        uses: ./.github/actions/twin-pin
+        with:
+          pin-block: ${{ inputs.pin_block }}
+          upstream-secret: ${{ secrets.BASE_UPSTREAM_RPC }}
+
+  # The Safe tool on a REAL SafeL2 1.4.1 (the canonical factory and singleton of Base, through a Twin fork): signing, execution, GS020 and GS026, and every
+  # roster change through the Safe CLI (src/safe/roster.e2e.test.ts): expansion 2/3 -> 2/4, a threshold raise to 3/4, a key rotation signed by the outgoing
+  # key, the rotated-out key refused by the tool and by the Safe, a threshold lower signed by the incoming key, a reduction back to 2/3, and the refusals
+  # (below 3 owners, threshold N, threshold 1). Throwaway keystores (src/ci/safe-e2e-keys.ts). require-tests fails a skipped file, so no chain is no pass.
+  safe-e2e-twin:
+    name: safe-e2e-twin
+    needs: pin
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CI_CLASS: system-correctness
+    if: ${{ !cancelled() && needs.pin.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the Twin chain at the run pin
+        id: fork
+        uses: ./.github/actions/twin-fork
+        with:
+          pin-block: ${{ needs.pin.outputs.block }}
+          upstream-secret: ${{ secrets.BASE_UPSTREAM_RPC }}
+      - uses: ./.github/actions/publish-contracts-setup
+      - name: Throwaway keystores and deployer gas
+        working-directory: publish-contracts
+        run: |
+          set -euo pipefail
+          pw="$RUNNER_TEMP/safe-e2e.pass"
+          umask 077
+          head -c 32 /dev/urandom | base64 > "$pw"
+          bun src/ci/safe-e2e-keys.ts --dir "$RUNNER_TEMP/safe-e2e-keys" --password-file "$pw" --rpc "${{ steps.fork.outputs.rpc-url }}" >> "$GITHUB_ENV"
+      - name: Real Safe tests (each file must pass, none may skip)
+        working-directory: publish-contracts
+        run: bun src/ci/require-tests.ts --suite safe-e2e --min 6
+      - name: Stop the Twin chain and save its RPC cache
+        if: always()
+        uses: ./.github/actions/twin-fork-save-cache

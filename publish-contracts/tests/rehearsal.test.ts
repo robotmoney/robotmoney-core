@@ -72,6 +72,23 @@ describe("keys", () => {
   }, 120_000);
 });
 
+describe("keys --names: only the named keystores (a Safe roster rehearsal's new owners)", () => {
+  test("makes NEW_D and NEW_E only and prints NAME=ADDRESS lines that equal the keystore addresses, no key and no passphrase", () => {
+    const { dir, pwf } = setup();
+    const r = spawnSync("bun", [join(import.meta.dir, "../src/rehearsal/cli.ts"), "keys", "--dir", dir, "--password-file", pwf, "--names", "NEW_D,NEW_E"], { encoding: "utf8" });
+    expect(r.status).toBe(0);
+    expect(readdirSync(dir).sort()).toEqual(["NEW_D", "NEW_E"]);
+    const lines = r.stdout.trim().split("\n");
+    expect(lines.map((l) => l.split("=")[0])).toEqual(["NEW_D", "NEW_E"]);
+    for (const l of lines) {
+      const [n, a] = l.split("=") as [string, string];
+      expect(a.toLowerCase()).toBe("0x" + (JSON.parse(readFileSync(join(dir, n), "utf8")).address as string).toLowerCase());
+      expect(r.stdout + r.stderr).not.toContain(bytesToHex(decryptKeystore(readFileSync(join(dir, n), "utf8"), PW)));
+    }
+    expect(r.stdout + r.stderr).not.toContain(PW);
+  }, 120_000);
+});
+
 describe("keys on the hidden-prompt path keep the passphrase in memory only (core 1695)", () => {
   const HPW = "owner-typed-passphrase-9876";
   /** Every file under a directory, recursively, with its bytes. */

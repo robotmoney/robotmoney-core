@@ -1260,16 +1260,39 @@ Not a gate. Scope and fixes move in two directions between `dev` and a release l
 
 **Logs RPC on 8453.** Every 8453 run sends `eth_getLogs` to `https://base.gateway.tenderly.co`. Put `--logs-rpc https://base.gateway.tenderly.co --logs-window 1000` in the `gate` list of the run config (`lists.gate`), so the `verify` steps (their role scans) and `prove-control` get it. Without it they fail with `RPC_REFUSED`, as 0.9.0's P3.83 and P9.83 did. `base-rpc.publicnode.com` answers HTTP 403 for archive logs. `mainnet.base.org` answers HTTP 429. Tenderly allows at most 1000 blocks per `eth_getLogs`, so the default 2000-block window gets "Invalid parameters" (0.10.0 P0.97). See [`stage-deployment.md`](../development/stage-deployment.md) (RPC choices).
 
-## 9. Safe and timelock self-administration (Twin-only)
+## 9. Safe and timelock self-administration
 
 Issue 1645, part of 1447. This section is the procedure for changing the Safe's
-own owners and threshold, and the timelock's own roles. The forge tests in
-`contracts/test/SafeIntegration.t.sol` (`test_selfAdmin_*`) run each action
-through the real Safe. The govern rows live in `publish-contracts/src/govern.ts`.
+own owners and threshold, and the timelock's own roles. There are two tools
+with one set of rules (`publish-contracts/src/safe/roster.ts`): the govern rows
+below (the vaults system, `publish-contracts/src/govern.ts`) and the Safe CLI's
+roster actions (the fund system, Deploy 4: "Safe roster changes with the Safe
+CLI" below).
 
-**Availability.** The rows run on the Twin chain (`918453`) only. They are
-refused with `USAGE` on `8453` before the Safe is read. That is owner question 2
-at its default (Twin-only). The owner may later decide to open them on mainnet.
+**Tests.** `publish-contracts/src/safe/roster.test.ts` and
+`publish-contracts/tests/govern.test.ts` check every rule with no chain. The
+`safe-e2e-twin` job of suite 28 runs `publish-contracts/src/safe/roster.e2e.test.ts`
+on a real SafeL2 1.4.1 on a Twin fork, through the Safe CLI: an expansion, a
+threshold raise, a key rotation, the rotated-out key refused by the tool and by
+the Safe (GS026), a threshold lower, a reduction back to the starting roster and
+the refusals. The old forge tests (`test_selfAdmin_*`) went with the multi-vault
+contracts (PR 2042).
+
+**The roster policy.** Every change is checked, before it is proposed and again
+before each signature and the execute, against the Safe's own rules (GS201 to
+GS205) and against the roster it would leave: at least 3 owners, a threshold
+from 2 to the owner count minus 1, and no owner that is also the deployer, the
+pauser or the emergency key (`PRODUCTION_ROSTER`, the rule the Safe is created
+under). So no change leaves one key able to act alone, and no single lost key
+can freeze the Safe. To go from 2 of 3 to 3 of 3 owners' consent, add an owner
+first.
+
+**Availability.** Twin chain (`918453`): open. Base mainnet (`8453`): the govern
+rows are refused with `USAGE` before the Safe is read (owner question 2 at its
+default). The Safe CLI's roster actions run on `8453` only with
+`--deployment-kind rehearsal`: the owner opened Base mainnet rehearsals
+(Deploy 4) on 2026-12-02 so the rotation, the expansion and the reduction are
+rehearsed on real contracts. Production on `8453` stays closed.
 
 | Row | What it does | Route |
 | --- | --- | --- |
@@ -1321,6 +1344,40 @@ are exempt, because that difference is what they make, and they log
 
 A second self-administration row runs before the sheet is updated (the Twin
 matrix runs several in a row); a stage row does not.
+
+### Safe roster changes with the Safe CLI (the fund system, Deploy 4)
+
+The fund system's governed calls go through `publish-contracts/src/safe/cli.ts`
+(runbook "The fund flow"). Its roster actions are one Safe transaction to the
+Safe itself, with no timelock and no delay, signed by the current threshold.
+
+| Action | Flags | Safe call |
+| --- | --- | --- |
+| `addOwner` | `--owner A --threshold T` | `addOwnerWithThreshold(A, T)` |
+| `removeOwner` | `--owner A --threshold T` | `removeOwner(prev, A, T)`; the tool reads `prev` |
+| `swapOwner` | `--old-owner A --new-owner B` | `swapOwner(prev, A, B)`: a key rotation |
+| `changeThreshold` | `--threshold T` | `changeThreshold(T)` |
+
+```
+bun publish-contracts/src/safe/cli.ts propose --rpc URL --chain-id 8453 --safe SAFE --action swapOwner --old-owner 0xOLD --new-owner 0xNEW --deployment-kind rehearsal --out swap.json
+bun publish-contracts/src/safe/cli.ts sign    --rpc URL --chain-id 8453 --bundle swap.json --signer keystore:PATH --deployment-kind rehearsal   # once per signing owner
+bun publish-contracts/src/safe/cli.ts execute --rpc URL --chain-id 8453 --bundle swap.json --signer keystore:DEPLOYER --deployment-kind rehearsal
+bun publish-contracts/src/safe/cli.ts roster  --rpc URL --chain-id 8453 --safe SAFE --expect-owners A,B,C --expect-threshold 2
+```
+
+`propose` of a change already in effect sends nothing and prints
+`safe.roster.in_effect`, so a resumed step is safe. `execute` reads the roster
+back against the change's own arguments and fails with `EFFECT_NOT_OBSERVED`
+when it does not hold. A bundle proposed before another change landed is
+refused at `sign` and `execute` (`STALE_BUNDLE`): propose it again. `roster`
+prints the live owners and threshold, and with `--expect-owners` and
+`--expect-threshold` fails on any difference. After a change, update
+`SAFE_OWNERS` and `SAFE_THRESHOLD` in the fund sheet as for the govern rows.
+
+**Rotating a key.** Prefer `swapOwner`: one transaction, the owner count and
+the threshold unchanged, and the old key stops signing the moment it lands.
+Then cancel any pending timelock operation the old key helped schedule. If the
+old key is lost, the other owners sign the swap; it never needs the old key.
 
 **Refused: module, guard and fallback-handler changes.** No row builds
 `enableModule`, `disableModule`, `setGuard`, `setModuleGuard` or

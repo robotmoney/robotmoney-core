@@ -2,20 +2,23 @@
 // A required CI guard: a core suite must RUN tests. `bun test` exits 0 when a file has only skipped tests, and a renamed or deleted file
 // silently drops out of a long list. This runs every file of a suite on its own and fails when the file is missing, when bun exits
 // non-zero, or when fewer than --min tests passed (default 1). A skipped-only file is a zero count and fails here.
-//   bun src/ci/require-tests.ts --suite sheet|chain-id|counts|stages|safe|verify|evidence|parity|gates|systems|retire|fund
+//   bun src/ci/require-tests.ts --suite sheet|chain-id|counts|stages|safe|safe-e2e|verify|evidence|parity|gates|systems|retire|fund
 //   bun src/ci/require-tests.ts --min 3 tests/a.test.ts tests/b.test.ts
 // Run from the publish-contracts directory.
 import { existsSync } from "node:fs";
 import { parseArgs } from "node:util";
 
-/** The nine core suites of the publish contracts package. Each file must pass at least one test. */
+/** The core suites of the publish contracts package. Each file must pass at least one test. */
 export const SUITES: Record<string, string[]> = {
   sheet: ["tests/sheet.test.ts", "tests/merge-sheet.test.ts"],
   "chain-id": ["tests/chain-id.test.ts", "tests/chain-floors.test.ts", "tests/floors.test.ts", "tests/actions-proof.test.ts"],
   counts: ["tests/counts.test.ts"],
   stages: ["tests/stages.test.ts", "tests/preflight.test.ts", "tests/runner.test.ts", "tests/core-harness-contract.test.ts"],
-  // src/safe/e2e.test.ts needs a real SafeL2 on the Twin chain: it runs in the safe-e2e job of publish-contracts.yml, not here
-  safe: ["src/safe/unit.test.ts", "src/safe/repo-guard.test.ts"],
+  // src/safe/e2e.test.ts and src/safe/roster.e2e.test.ts need a real SafeL2 on the Twin chain: they are the safe-e2e suite of the safe-e2e-twin job (suite-28)
+  safe: ["src/safe/unit.test.ts", "src/safe/repo-guard.test.ts", "src/safe/roster.test.ts"],
+  // the real SafeL2 1.4.1 on a Twin fork: signing, execution, GS020/GS026, and the roster changes (expansion, rotation, threshold, reduction) through the Safe CLI.
+  // A skipped file (no SAFE_TEST_* environment) passes zero tests and fails here, so the job cannot go green without a chain.
+  "safe-e2e": ["src/safe/e2e.test.ts", "src/safe/roster.e2e.test.ts"],
   verify: ["tests/verify/units.test.ts", "tests/verify/verify.test.ts", "tests/verify/artifacts.test.ts", "tests/verify/guard.test.ts", "tests/verify-stage.test.ts"],
   evidence: ["tests/evidence-check.test.ts", "tests/evidence-secret-scan.test.ts"],
   // reads core's stage table from REPO_ROOT (core checked out at the pinned DEPLOY_SHA): every row, env name, manifest and artifact exists in core
