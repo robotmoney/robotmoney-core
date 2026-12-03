@@ -58,6 +58,7 @@ recovery: |
   with the same CLI actions (remove SAFE_OWNER_D or SAFE_OWNER_E, threshold 2). No timelock operation is scheduled by this run.
 scope:
   - {pr: 2074, what: "Safe CLI roster actions (addOwner, removeOwner, swapOwner, changeThreshold, roster), the shared roster rules and policy, real-Safe CI", check: "P2.64-ros-reduce"}
+  - {pr: 2075, what: "Dependency audit fixes (cross-spawn, ws, curve25519-dalek) that keep the required CI checks green on the release line; no contract change", check: "P0.63-ros-install"}
 steps:
   - id: "P0.01-runbook-valid"
     standing: ["4.1"]
