@@ -13,21 +13,22 @@ flows:
   production: ["fund-roster"]
 notes: |
   What it does. The live Deploy 4 Safe (2 of 3, owners A, B and C of the sheet) goes through every roster change and back:
-  add NEW_D (2 of 4), raise the threshold (3 of 4), rotate NEW_D to NEW_E with swapOwner (D signs its own rotation), show D refused,
-  lower the threshold (3 of 4 to 2 of 4, E signs), remove NEW_E (2 of 3). NEW_D and NEW_E are throwaway keystores made in the run
-  (P0.69 on the Twin, P0.70 on 8453 with a typed passphrase). The real owners A, B and C are never rotated: losing one of them is not
-  a risk this run takes. The run ends where it started, which P2.64, P3.61 and the validator's rosterFlowProblems all require.
+  add SAFE_OWNER_D (2 of 4), raise the threshold (3 of 4), rotate SAFE_OWNER_D to SAFE_OWNER_E with swapOwner (D signs its own rotation), show D refused,
+  lower the threshold (3 of 4 to 2 of 4, E signs), remove SAFE_OWNER_E (2 of 3). SAFE_OWNER_D and SAFE_OWNER_E are new keystores made in the run
+  (P0.69 on the Twin, P0.70 on 8453). On 8453 they are KEPT, not thrown away: they are made in {ownerKeyDir}, the owner key folder
+  beside A, B and C, under the same passphrase, and go to key management after the run (decision D11-2). The owners A, B and C are
+  never rotated: losing one of them is not a risk this run takes. The run ends where it started, which P2.64, P3.61 and the validator's rosterFlowProblems all require.
 
   Tool. publish-contracts/src/safe/cli.ts roster actions (PR 2074): each change is one Safe transaction to the Safe itself, checked
   before the proposal, again before each signature and the execute, against the Safe's own rules (GS201 to GS205) and the roster
   policy (3+ owners, threshold 2 to N-1), and read back after the execute. P3.60 shows the policy refusals on the live Safe.
 
   Signers. ownerSigner and ownerSigner2 are owners A and B as for every fund-flow Safe call. newOwnerSignerD and newOwnerSignerE
-  are keystore:{runDir}/roster-keys/NEW_D and NEW_E (on the Twin with :{runDir}/roster-keys.pass appended). On 8453 the operator
-  types the NEW_D/NEW_E passphrase at each of their signatures. The deployer pays every execute; the owners only sign.
+  are keystore:{ownerKeyDir}/SAFE_OWNER_D and SAFE_OWNER_E (on the Twin {ownerKeyDir} is {runDir}/roster-keys and the specs end
+  :{runDir}/roster-keys.pass). On 8453 the passphrase is typed at each of their signatures, as for A and B. The deployer pays every execute.
 
-  After the run. The Safe nonce moved by 5. Owner A, B and C keys are unchanged. The throwaway keystores in {runDir}/roster-keys may be
-  deleted after the sign-off: neither key is an owner (P3.61).
+  After the run. The Safe nonce moved by 5. Owner A, B and C keys are unchanged. SAFE_OWNER_D and SAFE_OWNER_E stay in {ownerKeyDir}:
+  neither is an owner (P3.61), and their public addresses are in the evidence (new-owner-keys.json) for key management.
 
   Twin. Fork on {stageHost}, tunnelled to {tunnelPort}. The live Safe on the fork, signed by the live owner keystores with a passphrase file
   (allowed on 918453 only).
@@ -41,8 +42,8 @@ decisions:
   - id: "D11-2"
     question: "Which keys does the rehearsal rotate?"
     status: decided
-    answer: "Decided by the coordinator from canon (reversible): only two throwaway owners made in the run, NEW_D and NEW_E. Owners A, B and C are never removed or swapped, so no real key is at risk and the Safe ends on its starting roster. The owner may override."
-    decidedOn: "2026-12-02"
+    answer: "Only two new owners made in the run, SAFE_OWNER_D and SAFE_OWNER_E; owners A, B and C are never removed or swapped, so no live key is at risk and the Safe ends on its starting roster (coordinator, from canon). Owner, 2026-12-03: D and E are not thrown away; they are kept on the operator machine in the owner key folder and added to key management later."
+    decidedOn: "2026-12-03"
     ref: "docs/technical/security-model.md (Safe owners and threshold)"
   - id: "D4-13"
     question: "Which branch and tag satisfy the release gate for this run's tool code?"
@@ -53,8 +54,8 @@ decisions:
 recovery: |
   Before P2.60 nothing is sent. Each roster step is one Safe transaction; a rerun reads the roster first, and a change already in
   effect sends nothing (safe.roster.in_effect). A stopped run leaves the Safe on an intermediate roster that still meets the policy
-  (3 or 4 owners, threshold 2 or 3, owners A and B always among them): resume from the failed step, or put the Safe back by hand
-  with the same CLI actions (remove NEW_D or NEW_E, threshold 2). No timelock operation is scheduled by this run.
+  (3 or 4 owners, threshold 2 or 3, owners A and B always among them; at 3 of 4, A, B and C can still sign without D or E): resume from the failed step, or put the Safe back by hand
+  with the same CLI actions (remove SAFE_OWNER_D or SAFE_OWNER_E, threshold 2). No timelock operation is scheduled by this run.
 scope:
   - {pr: 2074, what: "Safe CLI roster actions (addOwner, removeOwner, swapOwner, changeThreshold, roster), the shared roster rules and policy, real-Safe CI", check: "P2.64-ros-reduce"}
 steps:
@@ -392,11 +393,12 @@ steps:
     added: "v0.10.1-onevault-safe-roster"
   - id: "P0.69-ros-new-keys-twin"
     standing: ["4.10"]
-    description: "On the Twin only: two throwaway owner keystores, NEW_D (the expansion) and NEW_E (D's rotated key), under a passphrase file the Twin allows. Their addresses are state; no key or passphrase is printed"
+    description: "On the Twin only: two new owner keystores, SAFE_OWNER_D and SAFE_OWNER_E, in {ownerKeyDir} (the run directory on the Twin) under a passphrase file the Twin allows. An existing pair is reused, never overwritten. Their addresses are state; no key or passphrase is printed"
     host: "control"
     phase: 0
     cmds:
-      - ["bash", "-c", "umask 077 && head -c 32 /dev/urandom | base64 > {runDir}/roster-keys.pass && bun publish-contracts/src/rehearsal/cli.ts keys --dir {runDir}/roster-keys --password-file {runDir}/roster-keys.pass --names NEW_D,NEW_E > {runDir}/roster-keys.txt && sed -n 's/^NEW_D=//p' {runDir}/roster-keys.txt > {runDir}/state/new-owner-d && sed -n 's/^NEW_E=//p' {runDir}/roster-keys.txt > {runDir}/state/new-owner-e && test -s {runDir}/state/new-owner-d && test -s {runDir}/state/new-owner-e"]
+      - ["bash", "-c", "umask 077 && mkdir -p {ownerKeyDir} && test -s {runDir}/roster-keys.pass || head -c 32 /dev/urandom | base64 > {runDir}/roster-keys.pass"]
+      - ["bash", "-c", "if test -e {ownerKeyDir}/SAFE_OWNER_D -o -e {ownerKeyDir}/SAFE_OWNER_E; then test -s {ownerKeyDir}/SAFE_OWNER_D && test -s {ownerKeyDir}/SAFE_OWNER_E || { echo 'one of SAFE_OWNER_D and SAFE_OWNER_E exists without the other in {ownerKeyDir}: refusing to overwrite a kept key' >&2; exit 1; }; echo 'kept keystores SAFE_OWNER_D and SAFE_OWNER_E found: reused, not overwritten'; else bun publish-contracts/src/rehearsal/cli.ts keys --dir {ownerKeyDir} --password-file {runDir}/roster-keys.pass --names SAFE_OWNER_D,SAFE_OWNER_E > /dev/null; fi && for n in D E; do f={ownerKeyDir}/SAFE_OWNER_$n; a=$(jq -r .address $f); case $a in 0x*) ;; *) a=0x$a;; esac; echo $a | tr A-F a-f > {runDir}/state/new-owner-$(echo $n | tr DE de); done && test -s {runDir}/state/new-owner-d && test -s {runDir}/state/new-owner-e"]
     expectExit: 0
     receipts: []
     irreversible: false
@@ -407,11 +409,11 @@ steps:
     added: "v0.10.1-onevault-safe-roster"
   - id: "P0.70-ros-new-keys-8453"
     standing: ["4.10"]
-    description: "On 8453 only: the same two throwaway owner keystores, NEW_D and NEW_E, under a passphrase typed at the hidden prompt and kept in memory only (no passphrase file signs for a Safe owner on 8453). The operator types the same passphrase whenever D or E signs. Their addresses are state"
+    description: "On 8453 only: two new owner keystores, SAFE_OWNER_D and SAFE_OWNER_E, made in the KEPT key folder {ownerKeyDir} beside owners A, B and C, under the same passphrase typed at the hidden prompt (no passphrase file signs for a Safe owner on 8453). They are kept after the run for key management (decision D11-2); an existing pair is reused, never overwritten. Their addresses are state"
     host: "control"
     phase: 0
     cmds:
-      - ["bash", "-c", "bun publish-contracts/src/rehearsal/cli.ts keys --dir {runDir}/roster-keys --names NEW_D,NEW_E > {runDir}/roster-keys.txt && sed -n 's/^NEW_D=//p' {runDir}/roster-keys.txt > {runDir}/state/new-owner-d && sed -n 's/^NEW_E=//p' {runDir}/roster-keys.txt > {runDir}/state/new-owner-e && test -s {runDir}/state/new-owner-d && test -s {runDir}/state/new-owner-e"]
+      - ["bash", "-c", "if test -e {ownerKeyDir}/SAFE_OWNER_D -o -e {ownerKeyDir}/SAFE_OWNER_E; then test -s {ownerKeyDir}/SAFE_OWNER_D && test -s {ownerKeyDir}/SAFE_OWNER_E || { echo 'one of SAFE_OWNER_D and SAFE_OWNER_E exists without the other in {ownerKeyDir}: refusing to overwrite a kept key' >&2; exit 1; }; echo 'kept keystores SAFE_OWNER_D and SAFE_OWNER_E found: reused, not overwritten'; else bun publish-contracts/src/rehearsal/cli.ts keys --dir {ownerKeyDir} --names SAFE_OWNER_D,SAFE_OWNER_E > /dev/null; fi && for n in D E; do f={ownerKeyDir}/SAFE_OWNER_$n; a=$(jq -r .address $f); case $a in 0x*) ;; *) a=0x$a;; esac; echo $a | tr A-F a-f > {runDir}/state/new-owner-$(echo $n | tr DE de); done && test -s {runDir}/state/new-owner-d && test -s {runDir}/state/new-owner-e"]
     expectExit: 0
     receipts: []
     irreversible: false
@@ -422,13 +424,14 @@ steps:
     added: "v0.10.1-onevault-safe-roster"
   - id: "P0.71-ros-new-keys-check"
     standing: ["4.10"]
-    description: "NEW_D and NEW_E are two new addresses: neither is a Safe owner, the deployer, the emergency key or the keeper, and their signer specs ({newOwnerSignerD}, {newOwnerSignerE}) name their keystores"
+    description: "SAFE_OWNER_D and SAFE_OWNER_E are two new addresses: neither is a Safe owner, the deployer, the emergency key or the keeper, and their signer specs ({newOwnerSignerD}, {newOwnerSignerE}) name their keystores in {ownerKeyDir}. Their public addresses go to the evidence for key management"
     host: "control"
     phase: 0
     cmds:
-      - ["bash", "-c", "d=$(cat {runDir}/state/new-owner-d | tr A-F a-f); e=$(cat {runDir}/state/new-owner-e | tr A-F a-f); test \"$d\" != \"$e\" && for x in $(echo {sheet:SAFE_OWNERS},{sheet:ADMIN_ADDRESS},{sheet:EMERGENCY_ADDRESS},{sheet:KEEPER_ADDRESS} | tr ',' ' ' | tr A-F a-f); do test \"$x\" != \"$d\" && test \"$x\" != \"$e\" || { echo \"a new owner key collides with $x\" >&2; exit 1; }; done && echo \"{newOwnerSignerD}\" | grep -q '{runDir}/roster-keys/NEW_D' && echo \"{newOwnerSignerE}\" | grep -q '{runDir}/roster-keys/NEW_E'"]
+      - ["bash", "-c", "d=$(cat {runDir}/state/new-owner-d | tr A-F a-f); e=$(cat {runDir}/state/new-owner-e | tr A-F a-f); test \"$d\" != \"$e\" && for x in $(echo {sheet:SAFE_OWNERS},{sheet:ADMIN_ADDRESS},{sheet:EMERGENCY_ADDRESS},{sheet:KEEPER_ADDRESS} | tr ',' ' ' | tr A-F a-f); do test \"$x\" != \"$d\" && test \"$x\" != \"$e\" || { echo \"a new owner key collides with $x\" >&2; exit 1; }; done && echo \"{newOwnerSignerD}\" | grep -q '{ownerKeyDir}/SAFE_OWNER_D' && echo \"{newOwnerSignerE}\" | grep -q '{ownerKeyDir}/SAFE_OWNER_E' && jq -n --arg d \"$d\" --arg e \"$e\" '{SAFE_OWNER_D: $d, SAFE_OWNER_E: $e, kept: true, note: \"owner keys kept on the operator machine for key management; neither is a Safe owner after the run\"}' > {evidenceDir}/new-owner-keys.json"]
     expectExit: 0
-    receipts: []
+    receipts:
+      - {"dir": "{evidenceDir}", "pattern": "new-owner-keys.json", "required": true}
     irreversible: false
     flow: "fund-roster"
     onlyFor: ["twin", "rehearsal"]
@@ -507,7 +510,7 @@ steps:
     maxMinutes: 60
   - id: "P2.60-ros-expand"
     standing: ["4.10"]
-    description: "Expansion: the Safe adds NEW_D at threshold 2 (2 of 3 becomes 2 of 4), one Safe transaction to the Safe itself, signed by two owners. The roster reads back as the sheet's owners plus D at 2"
+    description: "Expansion: the Safe adds SAFE_OWNER_D at threshold 2 (2 of 3 becomes 2 of 4), one Safe transaction to the Safe itself, signed by two owners. The roster reads back as the sheet's owners plus D at 2"
     host: "control"
     phase: 2
     cmds:
@@ -551,7 +554,7 @@ steps:
     added: "v0.10.1-onevault-safe-roster"
   - id: "P2.62-ros-rotate"
     standing: ["4.10"]
-    description: "Key rotation: swapOwner replaces NEW_D with NEW_E in one transaction, signed by three owners at threshold 3, D among them (the outgoing key signs its own rotation). The roster reads back with E in D's place at 3"
+    description: "Key rotation: swapOwner replaces SAFE_OWNER_D with SAFE_OWNER_E in one transaction, signed by three owners at threshold 3, D among them (the outgoing key signs its own rotation). The roster reads back with E in D's place at 3"
     host: "control"
     phase: 2
     cmds:
@@ -567,19 +570,19 @@ steps:
     receipts: []
     irreversible: true
     notBefore: {"afterStep": "P2.61-ros-raise", "hours": 0}
-    signersOnCall: "Safe owners ownerSigner, ownerSigner2 and NEW_D (newOwnerSignerD, threshold 3), the deployer as gas payer"
+    signersOnCall: "Safe owners ownerSigner, ownerSigner2 and SAFE_OWNER_D (newOwnerSignerD, threshold 3), the deployer as gas payer"
     executionWindow: "Immediate: a roster change has no timelock delay; it executes in the same step"
     flow: "fund-roster"
     onlyFor: ["twin", "rehearsal"]
     added: "v0.10.1-onevault-safe-roster"
   - id: "P2.63-ros-lower"
     standing: ["4.10"]
-    description: "The rotated-out key is refused: NEW_D can no longer sign (the Safe CLI refuses it as NOT_OWNER). Threshold lower: 3 of 4 becomes 2 of 4, signed by three owners, E among them (the rotated-in key signs). The roster reads back at 2"
+    description: "The rotated-out key is refused: SAFE_OWNER_D can no longer sign (the Safe CLI refuses it as NOT_OWNER). Threshold lower: 3 of 4 becomes 2 of 4, signed by three owners, E among them (the rotated-in key signs). The roster reads back at 2"
     host: "control"
     phase: 2
     cmds:
       - ["bun", "publish-contracts/src/safe/cli.ts", "propose", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--safe", "{m:safe.safe}", "--action", "changeThreshold", "--threshold", "2", "--out", "{runDir}/bundles/roster-4-threshold-2.json", "--deployment-kind", "{deploymentKind}"]
-      - ["bash", "-c", "if bun publish-contracts/src/safe/cli.ts sign --rpc {rpcUrl} --chain-id {chainId} --bundle {runDir}/bundles/roster-4-threshold-2.json --signer {newOwnerSignerD} --deployment-kind {deploymentKind} 2> >(tee {runDir}/roster-d-refused.err >&2); then echo 'NEW_D still signs after its rotation' >&2; exit 1; fi; grep -q NOT_OWNER {runDir}/roster-d-refused.err && echo 'NEW_D refused: NOT_OWNER'"]
+      - ["bash", "-c", "if bun publish-contracts/src/safe/cli.ts sign --rpc {rpcUrl} --chain-id {chainId} --bundle {runDir}/bundles/roster-4-threshold-2.json --signer {newOwnerSignerD} --deployment-kind {deploymentKind} 2> >(tee {runDir}/roster-d-refused.err >&2); then echo 'SAFE_OWNER_D still signs after its rotation' >&2; exit 1; fi; grep -q NOT_OWNER {runDir}/roster-d-refused.err && echo 'SAFE_OWNER_D refused: NOT_OWNER'"]
       - ["bun", "publish-contracts/src/safe/cli.ts", "sign", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--bundle", "{runDir}/bundles/roster-4-threshold-2.json", "--signer", "{ownerSigner}", "--deployment-kind", "{deploymentKind}"]
       - ["bun", "publish-contracts/src/safe/cli.ts", "sign", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--bundle", "{runDir}/bundles/roster-4-threshold-2.json", "--signer", "{ownerSigner2}", "--deployment-kind", "{deploymentKind}"]
       - ["bun", "publish-contracts/src/safe/cli.ts", "sign", "--rpc", "{rpcUrl}", "--chain-id", "{chainId}", "--bundle", "{runDir}/bundles/roster-4-threshold-2.json", "--signer", "{newOwnerSignerE}", "--deployment-kind", "{deploymentKind}"]
@@ -591,14 +594,14 @@ steps:
     receipts: []
     irreversible: true
     notBefore: {"afterStep": "P2.62-ros-rotate", "hours": 0}
-    signersOnCall: "Safe owners ownerSigner, ownerSigner2 and NEW_E (newOwnerSignerE, threshold 3), the deployer as gas payer"
+    signersOnCall: "Safe owners ownerSigner, ownerSigner2 and SAFE_OWNER_E (newOwnerSignerE, threshold 3), the deployer as gas payer"
     executionWindow: "Immediate: a roster change has no timelock delay; it executes in the same step"
     flow: "fund-roster"
     onlyFor: ["twin", "rehearsal"]
     added: "v0.10.1-onevault-safe-roster"
   - id: "P2.64-ros-reduce"
     standing: ["4.10"]
-    description: "Reduction: the Safe removes NEW_E at threshold 2 (2 of 4 becomes 2 of 3), signed by two owners. The Safe is back on the sheet's roster, read back against SAFE_OWNERS and SAFE_THRESHOLD"
+    description: "Reduction: the Safe removes SAFE_OWNER_E at threshold 2 (2 of 4 becomes 2 of 3), signed by two owners. The Safe is back on the sheet's roster, read back against SAFE_OWNERS and SAFE_THRESHOLD"
     host: "control"
     phase: 2
     cmds:
@@ -722,7 +725,7 @@ steps:
     added: "v0.10.1-onevault-safe-roster"
   - id: "P3.61-ros-final"
     standing: ["4.5", "4.10"]
-    description: "The end state: the Safe holds the sheet's roster, neither throwaway key is an owner, no module or guard was set, every roster bundle of the run recorded its execution, and the live Deploy 4 record is byte for byte what P0.65 copied"
+    description: "The end state: the Safe holds the sheet's roster, neither SAFE_OWNER_D nor SAFE_OWNER_E is an owner, no module or guard was set, every roster bundle of the run recorded its execution, and the live Deploy 4 record is byte for byte what P0.65 copied"
     host: "control"
     phase: 3
     cmds:

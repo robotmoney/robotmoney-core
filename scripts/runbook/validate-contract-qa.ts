@@ -71,7 +71,7 @@ export const SCALARS = new Set([
   "liveManifestDir", "liveEvidenceDir", "liveSheet",
   // The fund-roster flow (a Safe roster rehearsal on the live Deploy 4 Safe): the signer specs of the two throwaway owners the run adds and rotates, D and E. On the Twin
   // keystore:PATH:PASSFILE; on 8453 keystore:PATH (the passphrase typed: no passphrase file signs for a Safe owner on 8453, security-model).
-  "newOwnerSignerD", "newOwnerSignerE",
+  "newOwnerSignerD", "newOwnerSignerE", "ownerKeyDir",
 ]);
 /**
  * The flows a step belongs to (README "Flows"): a new deployment, or a governed upgrade of the live deployment, both of the vaults system; or `fund`, the fund system's

@@ -54,9 +54,9 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
     case "keys": {
       const dir = need(f, "dir");
       const pwFile = f["password-file"];
-      // Hidden prompt (the owner path): the passphrase stays in memory. It is never an argument, never in the environment and never written to a file.
+      // Hidden prompt (the owner path): the passphrase stays in memory. It is never an argument, never in the environment and never written to a file. The prompt text is one the Deploy 4 signing driver answers (PASS_RE: "Keystore passphrase"); 16+ characters.
       let password: string | undefined;
-      if (!pwFile) { password = await (io.hidden ?? hidden)("Rehearsal key passphrase (16+ chars): "); assertPassword(password); }
+      if (!pwFile) { password = await (io.hidden ?? hidden)("Keystore passphrase: "); assertPassword(password); }
       const names = f.names ? f.names.split(",").map((n) => n.trim()).filter(Boolean) : undefined;
       const keys = makeRehearsalKeys({ dir, ...(pwFile ? { passwordFile: pwFile } : { password }), ...(names ? { names } : {}) });
       process.stdout.write(names ? names.map((n) => `${n}=${keys.addresses[n]}`).join("\n") + "\n" : sheetFragment(keys, f["chain-id"] ? Number(f["chain-id"]) : undefined));
