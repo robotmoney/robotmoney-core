@@ -5,12 +5,18 @@
 //
 //   safe-cli create  --rpc URL --chain-id N --owners A,B,C --threshold T --signer SPEC [--salt-nonce N] [--deploy-sha SHA] [--yes] [--dry-run] [--out safe.json]
 //   safe-cli propose --rpc URL --chain-id N --safe A --timelock A --action ACTION --out bundle.json [action flags]
+//   safe-cli propose --rpc URL --chain-id N --safe A --action ROSTER_ACTION --out bundle.json [roster flags] [--deployment-kind rehearsal]
+//   safe-cli roster  --rpc URL --chain-id N --safe A [--expect-owners A,B,C --expect-threshold T]   (reads the live roster; exits 1 on a difference)
 //   safe-cli show    --rpc URL --chain-id N --bundle F
 //   safe-cli sign    --rpc URL --chain-id N --bundle F --signer SPEC [--mode raw|eth_sign]
 //   safe-cli import  --rpc URL --chain-id N --bundle F --signatures FILE_OR_HEX
 //   safe-cli execute --rpc URL --chain-id N --bundle F --signer SPEC [--priority-gas-price WEI] [--gas-price WEI]   (the gas payer; the fee flags are cast's, the run's fee level)
 // Actions: schedule|execute (--target --data [--value]), scheduleBatch|executeBatch (--targets --datas [--values]), cancel (--id),
 //          updateDelay (--new-delay SECONDS --phase schedule|execute [--allow-unsafe-delay yes]); all take --salt, [--predecessor], [--delay].
+// Roster actions (safe/roster.ts; one Safe transaction to the Safe itself, no timelock): addOwner (--owner --threshold), removeOwner (--owner --threshold),
+//          swapOwner (--old-owner --new-owner: a key rotation), changeThreshold (--threshold). Each is checked against the Safe's own rules and the roster
+//          policy (3+ owners, threshold 2 to N-1) before the proposal, again before each signature and the execute, and read back after the execute.
+//          On Base mainnet (8453) sign, propose and execute of a roster change need --deployment-kind rehearsal (owner question 2: production stays closed).
 import { createInterface } from "node:readline";
 import { writeFileSync } from "node:fs";
 import type { Address, Hex } from "viem";
@@ -24,6 +30,15 @@ import {
 import { describeBundle, executeTx, importSignatureBundle, proposeTx, readBundle, signTx, writeBundle } from "./tx.ts";
 import { assertNoPlaintextKeys } from "./guard.ts";
 import { MAINNET_CHAIN_ID } from "../chains.ts";
+import {
+  ROSTER_ACTIONS, assertRosterChangeAllowed, buildRosterCall, checkRosterChange, decodeRosterCall, describeRosterChange, isRosterAction, readRoster,
+  rosterChangeEffect, rosterChangeFromFlags,
+} from "./roster.ts";
+import { existsSync } from "node:fs";
+import { sameAddress } from "./chain.ts";
+
+/** The forbidden owner labels of a roster (the deployer and the operational keys), from the environment like `create`. */
+const forbiddenOwnersFromEnv = (): Record<string, string | undefined> => Object.fromEntries(["ADMIN_ADDRESS", "PAUSER_ADDRESS", "EMERGENCY_ADDRESS"].map((k) => [k, process.env[k]]));
 
 /** The explicit fee flags (wei), cast's names: --gas-price is the EIP-1559 max fee, --priority-gas-price the tip. Absent, the node default. */
 export function feesFromFlags(f: Record<string, string>): SendFees {
@@ -61,7 +76,7 @@ export function callsFromFlags(f: Record<string, string>): TimelockCall[] {
 
 async function main(argv: string[]): Promise<number> {
   const [cmd, ...rest] = argv;
-  if (!cmd) throw new SafeToolError("BAD_INPUT", "usage: safe-cli <create|propose|show|sign|import|execute> [flags] (see the header of cli.ts)");
+  if (!cmd) throw new SafeToolError("BAD_INPUT", "usage: safe-cli <create|propose|roster|show|sign|import|execute> [flags] (see the header of cli.ts)");
   const f = parseFlags(rest);
   const rpcUrl = f.rpc ?? process.env.ETH_RPC_URL;
   if (!rpcUrl) throw new SafeToolError("BAD_INPUT", "set --rpc or ETH_RPC_URL");
@@ -94,8 +109,45 @@ async function main(argv: string[]): Promise<number> {
   if (!safeAddress) throw new SafeToolError("BAD_INPUT", "--safe ADDRESS (or --bundle FILE) is required");
   const handle = await connectSafe({ ...chain, safeAddress, logger });
 
+  /** A bundle that changes the Safe's roster (its target is the Safe, its calldata an OwnerManager call): gated on Base mainnet. */
+  const gateRosterBundle = (file: string | undefined) => {
+    if (!file) return;
+    const b = readBundle(file);
+    if (sameAddress(b.to, b.safe) && decodeRosterCall(b.data)) assertRosterChangeAllowed(chainId, f["deployment-kind"], MAINNET_CHAIN_ID);
+  };
+
   switch (cmd) {
+    case "roster": {
+      const live = await readRoster(handle.client, handle.address);
+      const view = { safe: handle.address, chain_id: chainId, owners: live.owners, threshold: live.threshold.toString(), nonce: await handle.nonce() };
+      console.log(JSON.stringify(view));
+      const problems: string[] = [];
+      if (f["expect-owners"] !== undefined) {
+        const sorted = (xs: readonly string[]) => xs.map((x) => x.toLowerCase()).sort().join(",");
+        if (sorted(live.owners) !== sorted(csv(f["expect-owners"]))) problems.push(`owners on chain ${sorted(live.owners)}, expected ${sorted(csv(f["expect-owners"]))}`);
+      }
+      if (f["expect-threshold"] !== undefined && live.threshold.toString() !== f["expect-threshold"]) problems.push(`threshold on chain ${live.threshold}, expected ${f["expect-threshold"]}`);
+      if (problems.length) throw new SafeToolError("VERIFY_FAILED", `the Safe roster differs: ${problems.join("; ")}`, { problems });
+      return 0;
+    }
     case "propose": {
+      if (isRosterAction(f.action)) {
+        assertRosterChangeAllowed(chainId, f["deployment-kind"], MAINNET_CHAIN_ID);
+        if (f.timelock) throw new SafeToolError("BAD_INPUT", `--action ${f.action} is a Safe transaction to the Safe itself: it takes no --timelock`);
+        const out = need(f, "out");
+        const change = rosterChangeFromFlags(f.action, f);
+        const live = await readRoster(handle.client, handle.address);
+        // a rerun after this bundle's own execution: the change is in effect and the bundle records it. Nothing is proposed.
+        if (checkRosterChange(change, live, handle.address, undefined, forbiddenOwnersFromEnv()) === "in-effect") {
+          const prior = existsSync(out) ? readBundle(out) : undefined;
+          console.log(JSON.stringify({ event: "safe.roster.in_effect", change: describeRosterChange(change), owners: live.owners, threshold: live.threshold.toString(), bundle: prior?.executed ? out : null, executed: prior?.executed?.tx_hash ?? null }));
+          return 0;
+        }
+        const call = buildRosterCall(change, handle.address, live.owners);
+        await proposeTx(handle, { to: call.to, data: call.data, action: f.action, description: f.description ?? call.label, out });
+        console.error(`bundle written to ${out}. Next: ${handle.threshold} owners run 'sign', then any funded account runs 'execute'.`);
+        return 0;
+      }
       const timelock = need(f, "timelock") as Address;
       const common = { timelock, out: need(f, "out"), description: f.description };
       const salt = f.salt as Hex;
@@ -109,7 +161,7 @@ async function main(argv: string[]): Promise<number> {
         case "cancel": await cancelOnTimelock(handle, { ...common, id: need(f, "id") as Hex }); break;
         case "updateDelay":
           await updateTimelockDelay(handle, { ...common, newDelay: BigInt(need(f, "new-delay")), phase: (f.phase ?? "schedule") as "schedule" | "execute", salt, predecessor, delay, allowUnsafeDelay: Boolean(f["allow-unsafe-delay"]) }); break;
-        default: throw new SafeToolError("BAD_INPUT", "--action must be one of schedule, execute, scheduleBatch, executeBatch, cancel, updateDelay");
+        default: throw new SafeToolError("BAD_INPUT", `--action must be one of schedule, execute, scheduleBatch, executeBatch, cancel, updateDelay, ${ROSTER_ACTIONS.join(", ")}`);
       }
       console.error(`bundle written to ${common.out}. Next: each owner runs 'sign', then any funded account runs 'execute'.`);
       return 0;
@@ -120,6 +172,7 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
     case "sign": {
+      gateRosterBundle(need(f, "bundle"));
       const b = readBundle(need(f, "bundle"));
       console.error("REVIEW before signing. This Safe transaction, if executed, calls:\n" + describeBundle(b).map((l) => "    " + l).join("\n"));
       const signer = await signerFromSpec(f.signer ?? "env:signer", f["hd-path"]);
@@ -132,6 +185,7 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
     case "execute": {
+      gateRosterBundle(need(f, "bundle"));
       const b = readBundle(need(f, "bundle"));
       if (b.executed?.tx_hash && (await handle.nonce()) > b.nonce) {
         // a rerun after this bundle's own execution: already done, nothing is sent
@@ -143,6 +197,14 @@ async function main(argv: string[]): Promise<number> {
       if (!r.simulated) {
         if (b.timelock) await verifyTimelockEffect(handle, b);
         writeBundle(f.bundle!, r.bundle);
+        const change = sameAddress(b.to, b.safe) ? decodeRosterCall(b.data) : undefined;
+        if (change) {
+          // the read-back against the change's own arguments, never a sheet: the sheet's SAFE_OWNERS / SAFE_THRESHOLD is what goes stale here
+          const after = await readRoster(handle.client, handle.address);
+          const bad = rosterChangeEffect(change, after).problems;
+          if (bad.length) throw new SafeToolError("EFFECT_NOT_OBSERVED", `the roster change ${describeRosterChange(change)} is not in effect after ${r.txHash}: ${bad.join(", ")}`, { tx_hash: r.txHash, problems: bad });
+          logger.log("info", "safe.roster.changed", { change: describeRosterChange(change), owners: after.owners, threshold: after.threshold.toString(), hint: "update SAFE_OWNERS and SAFE_THRESHOLD in the sheet to these values" });
+        }
       }
       console.log(JSON.stringify({ tx_hash: r.txHash, block: r.block, safe_tx_hash: b.safe_tx_hash, simulated: r.simulated }));
       return 0;

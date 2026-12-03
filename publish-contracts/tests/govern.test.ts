@@ -1464,17 +1464,19 @@ describe("issue 1645: Safe and timelock self-administration rows (Twin-only by d
     const o0 = sheet.safeOwners[0]!;
     // the fake Safe's roster is live (B4): once o0 is swapped out it can no longer sign, so the later rows need signers for the owners the rows added
     const ownerSigners = [...signers(sheet), signerFor(NEW), signerFor(NEW2)];
-    await run(ctx, manifest, sheet, tl, { row: "safe-add-owner", selfAdmin: { owner: NEW, threshold: 3 }, emit: (l: string) => out.push(l) });
+    // expansion, a threshold raise, a key rotation, a reduction: every roster on the way keeps the policy (3+ owners, threshold 2 to N-1)
+    await run(ctx, manifest, sheet, tl, { row: "safe-add-owner", selfAdmin: { owner: NEW, threshold: 2 }, emit: (l: string) => out.push(l) });
     expect(tl.s.owners).toContain(NEW);
+    expect(tl.s.threshold).toBe(2n);
+    await run(ctx, manifest, sheet, tl, { ownerSigners, row: "safe-change-threshold", selfAdmin: { threshold: 3 }, emit: (l: string) => out.push(l) });
     expect(tl.s.threshold).toBe(3n);
     await run(ctx, manifest, sheet, tl, { ownerSigners, row: "safe-swap-owner", selfAdmin: { oldOwner: o0, newOwner: NEW2 }, emit: (l: string) => out.push(l) });
     expect(tl.s.owners).not.toContain(o0);
     expect(tl.s.owners).toContain(NEW2);
     await run(ctx, manifest, sheet, tl, { ownerSigners, row: "safe-remove-owner", selfAdmin: { owner: NEW, threshold: 2 }, emit: (l: string) => out.push(l) });
     expect(tl.s.owners).not.toContain(NEW);
-    await run(ctx, manifest, sheet, tl, { ownerSigners, row: "safe-change-threshold", selfAdmin: { threshold: 3 }, emit: (l: string) => out.push(l) });
-    expect(tl.s.threshold).toBe(3n);
-    expect(out.map((l) => JSON.parse(l).row)).toEqual(["safe-add-owner", "safe-swap-owner", "safe-remove-owner", "safe-change-threshold"]);
+    expect(tl.s.threshold).toBe(2n);
+    expect(out.map((l) => JSON.parse(l).row)).toEqual(["safe-add-owner", "safe-change-threshold", "safe-swap-owner", "safe-remove-owner"]);
     expect(tl.s.events.filter((e) => e.startsWith("schedule"))).toEqual([]);
     expect(manifest.stages.govern).toBeUndefined();
   });
@@ -1483,7 +1485,7 @@ describe("issue 1645: Safe and timelock self-administration rows (Twin-only by d
     const { ctx, sheet } = setup(ALL);
     const tl = fakeTimelock(sheet, DELAY);
     const manifest = newManifest(ctx, addr(0xa001));
-    const x = { row: "safe-change-threshold", selfAdmin: { threshold: 3 } };
+    const x = { row: "safe-add-owner", selfAdmin: { owner: NEW, threshold: 3 } };
     await run(ctx, manifest, sheet, tl, x);
     const n = tl.s.events.length;
     const again: string[] = [];
@@ -1496,7 +1498,7 @@ describe("issue 1645: Safe and timelock self-administration rows (Twin-only by d
     const { ctx, sheet } = setup(ALL);
     const tl = fakeTimelock(sheet, DELAY);
     tl.s.reads.getThreshold = 2n;
-    await expect(run(ctx, newManifest(ctx, addr(0xa001)), sheet, tl, { row: "safe-change-threshold", selfAdmin: { threshold: 3 } })).rejects.toMatchObject({ kind: "GOVERN" });
+    await expect(run(ctx, newManifest(ctx, addr(0xa001)), sheet, tl, { row: "safe-add-owner", selfAdmin: { owner: NEW, threshold: 3 } })).rejects.toMatchObject({ kind: "GOVERN" });
   });
 
   test("on a Twin fork grant and revoke are one schedule and one execute through the timelock, and read hasRole back", async () => {
@@ -1834,17 +1836,17 @@ describe("QA plan v1 B4: self-administration rows after the Safe changes", () =>
     const { ctx, sheet } = setup(ALL);
     const tl = fakeTimelock(sheet, DELAY);
     const manifest = newManifest(ctx, addr(0xa001));
-    await run(ctx, manifest, sheet, tl, { row: "safe-change-threshold", selfAdmin: { threshold: 3 } });
+    await run(ctx, manifest, sheet, tl, { row: "safe-add-owner", selfAdmin: { owner: NEW, threshold: 3 } });
     expect(tl.handle.threshold).toBe(3);
     const err = await rejection(run(ctx, manifest, sheet, tl, { ownerSigners: signers(sheet, 2), warp: warpTo(tl), row: "timelock-grant-role", selfAdmin: { role: ROLE, account: NEW } }));
     expect(err.kind).toBe("GOVERN");
     expect(err.message).toContain("2 of the 3");
     // The schedule bundle is built, then signing refuses: no Safe transaction executes and the timelock holds no operation.
-    expect(tl.s.events).toEqual(["propose:safe-change-threshold", "schedule:timelock-grant-role"]);
+    expect(tl.s.events).toEqual(["propose:safe-add-owner", "schedule:timelock-grant-role"]);
     expect(tl.s.ops.size).toBe(0);
     // with three signers the same row goes through the Safe at its new threshold
     await run(ctx, manifest, sheet, tl, { warp: warpTo(tl), row: "timelock-grant-role", selfAdmin: { role: ROLE, account: NEW } });
-    expect(tl.s.events).toEqual(["propose:safe-change-threshold", "schedule:timelock-grant-role", "schedule:timelock-grant-role", "execute:timelock-grant-role"]);
+    expect(tl.s.events).toEqual(["propose:safe-add-owner", "schedule:timelock-grant-role", "schedule:timelock-grant-role", "execute:timelock-grant-role"]);
   });
 
   test("the roster helpers: sheetRosterProblems names the sheet key that differs, safeAdminEffect reads a row's arguments back, safeRuleProblem is the Safe's rule", () => {

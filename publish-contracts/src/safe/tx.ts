@@ -1,6 +1,7 @@
 // Safe transaction lifecycle: propose (build + hash), sign per owner, import foreign signatures, execute.
 // The hash comes from the protocol-kit (and is cross-checked against an independent EIP-712 computation), signatures are packed by the
 // kit sorted by owner address, and every step is re-checked against the chain, so a stale or tampered bundle is refused before signing.
+import { buildRosterCall, checkRosterChange, decodeRosterCall, describeRosterChange, readRoster } from "./roster.ts";
 import { EthSafeSignature } from "@safe-global/protocol-kit";
 import { OperationType } from "@safe-global/types-kit";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -231,10 +232,27 @@ export async function reverifyBundle(handle: SafeHandle, b: SafeTxBundle): Promi
     throw new SafeToolError("BUNDLE_INVALID", "the bundle carries gas, refund or token fields; this tool signs none");
   }
   if (b.timelock) assertTimelockCall(b.to, b.data, b.timelock);
+  await assertRosterBundle(handle, b);
   const live = await handle.nonce();
   if (b.nonce !== live) throw new SafeToolError("STALE_BUNDLE", `stale bundle: it was built for Safe nonce ${b.nonce}, the Safe is at nonce ${live} (the transaction was executed, or another one was). Propose again.`, { bundle: b.nonce, live });
   const hash = await safeTxHashOf(handle, b.to, b.data, b.nonce);
   if (lc(hash) !== lc(b.safe_tx_hash)) throw new SafeToolError("HASH_MISMATCH", "the bundle's safe_tx_hash does not match what the Safe computes for its own fields. Do not sign it.", { bundle: b.safe_tx_hash, computed: hash });
+}
+
+/**
+ * A bundle whose target is the Safe itself and whose calldata is one of the four OwnerManager calls is a roster change (safe/roster.ts). Before it is
+ * signed or executed it is checked again against the LIVE roster: the calldata must be what the change builds from today's owner list (the linked-list
+ * predecessor moves when another change lands), and the change must still pass the Safe's rules and the roster policy. Any other self-call is not checked here.
+ */
+export async function assertRosterBundle(handle: SafeHandle, b: SafeTxBundle): Promise<void> {
+  if (!sameAddress(b.to, b.safe)) return;
+  const change = decodeRosterCall(b.data);
+  if (!change) return;
+  const live = await readRoster(handle.client, handle.address);
+  const verdict = checkRosterChange(change, live, handle.address);
+  if (verdict === "in-effect") throw new SafeToolError("STALE_BUNDLE", `the roster change is already in effect (${describeRosterChange(change)}); nothing to sign or send`);
+  const want = buildRosterCall(change, handle.address, live.owners);
+  if (lc(want.data) !== lc(b.data)) throw new SafeToolError("STALE_BUNDLE", "the roster change was built against another owner list (the Safe's owners moved since the proposal). Propose again.");
 }
 
 // ---- sign -----------------------------------------------------------------------------------------------------------------------------------

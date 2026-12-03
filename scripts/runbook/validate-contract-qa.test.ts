@@ -5,7 +5,7 @@ import { keccak256 } from "../ci/config-check.ts";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FUND_MANIFEST_FILES, FUND_SHEET, FUND_VAULT_MANIFESTS, QA_DIR, ROOT, applicableSteps, commandProblems, fundPausePairingProblems, isFundSheet, loadModel, parseRelease, parseSteps, localForkProblems, stateSelfReadProblems, qaSupersetProblems, recordStepProblems, sends, parseSheetText, runnableProblems, sheetProblems, gateAbsentPaths, mainOutProblems, rebalanceRoundProblems, keeperGasProblems, holdWaitProblems, fundExecuteProblems, unwindGuardProblems, upgradeBuildGateProblems, fundProxyArgProblems, fundProxyNames, validateAll, scheduledActionProblems, emergencyRevocationProblems } from "./validate-contract-qa.ts";
+import { FUND_MANIFEST_FILES, FUND_SHEET, FUND_VAULT_MANIFESTS, QA_DIR, ROOT, applicableSteps, commandProblems, fundPausePairingProblems, isFundSheet, loadModel, parseRelease, parseSteps, localForkProblems, stateSelfReadProblems, qaSupersetProblems, recordStepProblems, sends, parseSheetText, runnableProblems, sheetProblems, gateAbsentPaths, mainOutProblems, rebalanceRoundProblems, keeperGasProblems, holdWaitProblems, fundExecuteProblems, rosterFlowProblems, unwindGuardProblems, upgradeBuildGateProblems, fundProxyArgProblems, fundProxyNames, validateAll, scheduledActionProblems, emergencyRevocationProblems } from "./validate-contract-qa.ts";
 
 const model = loadModel(ROOT);
 const RELEASE = "releases/v0.5.0.yaml";
@@ -1028,7 +1028,7 @@ test("Step 3f OPS-03 and sheet model: scheduleBatch/executeBatch Safe actions an
   expect(safeCmd("scheduleBatch")).toEqual([]);
   expect(safeCmd("executeBatch")).toEqual([]);
   expect(safeCmd("approveBatch")).toEqual([
-    "P9.90-batch: --action approveBatch is no safe/cli.ts action (schedule, execute, scheduleBatch, executeBatch, cancel, updateDelay)",
+    "P9.90-batch: --action approveBatch is no safe/cli.ts action (schedule, execute, scheduleBatch, executeBatch, cancel, updateDelay, addOwner, removeOwner, swapOwner, changeThreshold)",
   ]);
 });
 
@@ -1241,4 +1241,40 @@ test("a fund-system --proxy must be a fund proxy of the stage table", () => {
   expect(fundProxyArgProblems([step("fund-governance")], "r", names)).toEqual([]);
   expect(fundProxyArgProblems([step("governance")], "r", names)).toHaveLength(2);
   expect(fundProxyArgProblems([{ id: "L", cmds: [["bun", "publish-contracts/src/cli.ts", "deploy-implementation", "--proxy", "governance"]] }], "r", names)).toEqual([]);
+});
+
+const rosterRelease = () => parseRelease(readFileSync(join(ROOT, QA_DIR, "releases", "v0.10.1-onevault-safe-roster.yaml"), "utf8"), "v0.10.1-onevault-safe-roster");
+
+test("fund-roster: the Deploy 4 Safe roster rehearsal runs twin and rehearsal only, every change executes and is read back, and the Safe ends on the sheet's roster", () => {
+  const r = rosterRelease();
+  const model = loadModel();
+  expect(applicableSteps(r, "production")).toEqual([]);
+  const twin = applicableSteps(r, "twin").map((s) => s.id);
+  const mainnet = applicableSteps(r, "rehearsal").map((s) => s.id);
+  for (const id of ["P2.60-ros-expand", "P2.61-ros-raise", "P2.62-ros-rotate", "P2.63-ros-lower", "P2.64-ros-reduce", "P3.60-ros-policy-refusals", "P3.61-ros-final"]) {
+    expect(twin).toContain(id);
+    expect(mainnet).toContain(id);
+  }
+  // the throwaway keys: a passphrase file on the Twin only, a typed passphrase on 8453
+  expect(twin).toContain("P0.69-ros-new-keys-twin");
+  expect(twin).not.toContain("P0.70-ros-new-keys-8453");
+  expect(mainnet).toContain("P0.70-ros-new-keys-8453");
+  expect(mainnet).not.toContain("P0.69-ros-new-keys-twin");
+  expect(JSON.stringify(r.steps.find((s) => s.id === "P0.70-ros-new-keys-8453")!.cmds)).not.toContain("password-file");
+  expect([...rosterFlowProblems(r), ...commandProblems(r.steps, model), ...keeperGasProblems(r), ...fundExecuteProblems(r)]).toEqual([]);
+  // every send waits for the go and the step before it
+  for (const s of r.steps.filter((x) => x.id.startsWith("P2.6"))) expect(s.irreversible && s.notBefore !== undefined).toBe(true);
+});
+
+test("fund-roster: rosterFlowProblems refuses a change never executed, a roster call without the rehearsal kind, a change not read back, and a run that does not end on the sheet's roster", () => {
+  const r = rosterRelease();
+  const edit = (id: string, f: (c: string[][]) => string[][]) => ({ ...r, steps: r.steps.map((s) => (s.id === id ? { ...s, cmds: f(s.cmds) } : s)) });
+  const noExec = edit("P2.60-ros-expand", (cs) => cs.filter((c) => c[2] !== "execute"));
+  expect(rosterFlowProblems(noExec).join("\n")).toContain("P2.60-ros-expand: proposes a Safe roster change");
+  const noKind = edit("P2.61-ros-raise", (cs) => cs.map((c) => (c[2] === "sign" ? c.slice(0, c.indexOf("--deployment-kind")) : c)));
+  expect(rosterFlowProblems(noKind).join("\n")).toContain("P2.61-ros-raise: safe/cli.ts sign of a roster change needs --deployment-kind {deploymentKind}");
+  const noRead = edit("P2.62-ros-rotate", (cs) => cs.filter((c) => c[2] !== "roster"));
+  expect(rosterFlowProblems(noRead).join("\n")).toContain("P2.62-ros-rotate: a roster change is not read back");
+  const noRestore = { ...r, steps: r.steps.filter((s) => s.id !== "P2.64-ros-reduce" && s.id !== "P3.61-ros-final") };
+  expect(rosterFlowProblems(noRestore).join("\n")).toContain("its last roster read must expect the sheet's roster");
 });
